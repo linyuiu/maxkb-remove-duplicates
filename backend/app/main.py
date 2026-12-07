@@ -412,6 +412,7 @@ class TaskBody(BaseModel):
     source_id: str
     knowledge_ids: list[str] = Field(min_length=1)
     threshold: float = Field(default=0.9, ge=0, le=1, allow_inf_nan=False)
+    min_coverage: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
     exclude_same_document: bool = False
     include_inactive_documents: bool = True
     batch_size: int = Field(default=1024, ge=1, le=4096)
@@ -590,7 +591,7 @@ def estimate_task(task_id: str, body: EstimateRequest, user=Depends(auth)):
                 "cancelled",
             ]:
                 raise HTTPException(409, "此运行不能重新扫描")
-            previous_config = {"include_inactive_documents": True, **previous.config}
+            previous_config = {"include_inactive_documents": True, "min_coverage": None, **previous.config}
             config = {key: previous_config[key] for key in config}
             config["retry_of"] = previous.id
         source = get(s, DataSource, config["source_id"])

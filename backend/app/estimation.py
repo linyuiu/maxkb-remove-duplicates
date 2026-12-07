@@ -47,6 +47,7 @@ def task_config(task):
             "source_id",
             "knowledge_ids",
             "threshold",
+            "min_coverage",
             "exclude_same_document",
             "include_inactive_documents",
             "batch_size",
@@ -83,6 +84,8 @@ def phase_prediction(history, config, plan, chunks, paragraphs, comparisons, dim
     if sorted(set(history["knowledge_ids"]))!=sorted(set(config["knowledge_ids"])):
         return None
     if any(history[key]!=config[key] for key in ("threshold","exclude_same_document")):
+        return None
+    if history.get("min_coverage") != config.get("min_coverage"):
         return None
     if (history["include_inactive_documents"] if history["include_inactive_documents"] is not None else True)!=config.get("include_inactive_documents",True):
         return None
@@ -248,7 +251,7 @@ def timing(predictions, initial=None):
 def historical_samples(session, source_id):
     # Project only compact phase data; never load large batch-series JSON or ORM relationships.
     fields={"engine":"comparison_engine","source_id":"source_id","knowledge_ids":"knowledge_ids",
-            "threshold":"threshold","exclude_same_document":"exclude_same_document",
+            "threshold":"threshold","min_coverage":"min_coverage","exclude_same_document":"exclude_same_document",
             "include_inactive_documents":"include_inactive_documents","dimension":"actual_dimensions",
             "model_id":"actual_embedding_model_id","block_size":"matrix_block_size","execution_plan":"execution_plan"}
     expressions=[]
@@ -256,7 +259,7 @@ def historical_samples(session, source_id):
         value=Run.config[key]
         if label in ("engine","source_id","model_id"):
             value=value.as_string()
-        elif label=="threshold":
+        elif label in ("threshold", "min_coverage"):
             value=value.as_float()
         elif label in ("exclude_same_document","include_inactive_documents"):
             value=value.as_boolean()

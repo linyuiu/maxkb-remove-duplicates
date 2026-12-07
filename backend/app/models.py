@@ -61,6 +61,7 @@ class Task(Base):
     source_id: Mapped[str] = mapped_column(ForeignKey("data_sources.id"))
     knowledge_ids: Mapped[list] = mapped_column(JSON)
     threshold: Mapped[float] = mapped_column(Float, default=0.9)
+    min_coverage: Mapped[float] = mapped_column(Float, default=0.8, server_default="0.8")
     exclude_same_document: Mapped[bool] = mapped_column(Boolean, default=False)
     include_inactive_documents: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=text("true")

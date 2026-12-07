@@ -340,6 +340,7 @@ def compare_snapshot(run_id, token, store, control=None):
                     with measure("matrix_compute", "矩阵比较（含队列等待）"):
                         completed = compare(
                             store, threshold=config["threshold"],
+                            min_coverage=config.get("min_coverage"),
                             exclude_same_document=config["exclude_same_document"],
                             block_size=block_size, threads=settings.threads,
                             consume=pipeline.submit, checkpoint=pipeline.checkpoint,

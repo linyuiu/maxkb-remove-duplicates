@@ -5,7 +5,7 @@ import queue
 import sys
 import threading
 
-from .bulk_writer import RESULT_BATCH_ROWS, RESULT_BUFFER_BYTES
+from .bulk_writer import RESULT_BATCH_ROWS, RESULT_BUFFER_BYTES, match_values
 from .profiling import current, measure, timed
 
 _END = object()
@@ -64,9 +64,7 @@ class ResultPipeline:
     def submit(self, rows):
         for row in rows:
             self._check()
-            value=(row["left_id"],row["right_id"],float(row["similarity"]),row["left_embedding_id"],row["right_embedding_id"])
-            if value[0]>value[1]:
-                value=(value[1],value[0],value[2],value[4],value[3])
+            value = match_values(row)
             key=value[:2]
             old=self.pending.get(key)
             if old is not None and (old[2]>value[2] or (old[2]==value[2] and old[3:]<=value[3:])):

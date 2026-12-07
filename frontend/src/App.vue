@@ -415,6 +415,7 @@ async function openTask(row?: Row) {
       ? {
           ...row,
           knowledge_ids: [...row.knowledge_ids],
+          min_coverage: row.min_coverage ?? 0.8,
           include_inactive_documents: row.include_inactive_documents ?? true,
         }
       : {
@@ -422,6 +423,7 @@ async function openTask(row?: Row) {
           source_id: "",
           knowledge_ids: [],
           threshold: 0.9,
+          min_coverage: 0.8,
           exclude_same_document: false,
           include_inactive_documents: true,
           batch_size: 1024,
@@ -606,6 +608,14 @@ async function openRun(row: Row, initialPairs?: Row) {
       loadingResultKnowledge.value = false;
     }
   });
+}
+function formatPairSimilarity(pair: Row) {
+  const similarity = pair.similarity;
+  if (similarity === 1 && pair.left.content !== pair.right.content) {
+    return "满分（正文不同）";
+  }
+  const percent = (similarity * 100).toFixed(2);
+  return similarity < 1 && percent === "100.00" ? ">99.99%" : `${percent}%`;
 }
 async function review(pair: Row, status: string) {
   await action(async () => {
@@ -1065,8 +1075,12 @@ onUnmounted(() => {
                   ></el-table-column
                 ><el-table-column
                   prop="threshold"
-                  label="阈值"
-                  width="72"
+                  label="相似度"
+                  width="82"
+                /><el-table-column
+                  prop="min_coverage"
+                  label="覆盖率"
+                  width="82"
                 /><el-table-column
                   label="定时"
                   min-width="180"
@@ -1347,7 +1361,10 @@ onUnmounted(() => {
             <div class="result-count">
               共 {{ total }} 对相似段落
               <span class="muted"
-                >· 任务阈值 {{ selectedRun.config.threshold }}</span
+                >· 相似度阈值 {{ selectedRun.config.threshold }}</span
+              >
+              <span v-if="selectedRun.config.min_coverage != null" class="muted"
+                >· 最低覆盖率 {{ selectedRun.config.min_coverage }}</span
               >
             </div>
             <el-empty
@@ -1356,8 +1373,9 @@ onUnmounted(() => {
             <article v-for="pair in results" :key="pair.id" class="pair">
               <div class="pair-heading">
                 <div>
-                  <span class="score" title="最高相似度"
-                    >{{ (pair.similarity * 100).toFixed(2) }}%</span
+                  <span class="muted">最高 chunk 相似度</span>
+                  <span class="score" title="正文 chunk 两两比较所得的最高余弦相似度"
+                    >{{ formatPairSimilarity(pair) }}</span
                   >
                 </div>
                 <div>
@@ -1405,7 +1423,12 @@ onUnmounted(() => {
                   <h4 v-if="pair[side].title">{{ pair[side].title }}</h4>
                   <pre>{{ pair[side].content }}</pre>
                   <div class="paragraph-footer">
-                    <small>段落 {{ pair[side].paragraph_id }}</small>
+                    <small>
+                      段落 {{ pair[side].paragraph_id }}
+                      <span v-if="pair.matched_chunks != null">
+                        · chunk 命中 {{ pair.matched_chunks }}/{{ pair[side + "_chunks"] }}
+                      </span>
+                    </small>
                     <div>
                       <el-button
                         text
@@ -1871,6 +1894,18 @@ onUnmounted(() => {
             :max="1"
             :step="0.01"
             :precision="3" /></el-form-item
+        ><el-form-item label="最低 chunk 覆盖率">
+          <el-input-number
+            v-model="taskForm.min_coverage"
+            aria-label="最低 chunk 覆盖率，按 chunk 较少的一侧计算"
+            :min="0"
+            :max="1"
+            :step="0.01"
+            :precision="3" />
+          <div class="muted small">
+            按 chunk 较少的一侧计算。该侧有 2～4 个 chunk 时，所需匹配数四舍五入。
+          </div>
+        </el-form-item
         ><el-form-item label="矩阵块大小"
           ><el-input-number v-model="taskForm.batch_size" :min="1" :max="4096"
         /></el-form-item>

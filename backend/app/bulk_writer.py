@@ -39,6 +39,23 @@ RESULT_BUFFER_BYTES = 128 * 1024**2
 PROGRESS_INTERVAL = 5.0
 
 
+def match_values(row):
+    if isinstance(row, dict):
+        value = (row["left_id"], row["right_id"], float(row["similarity"]),
+                 row["left_embedding_id"], row["right_embedding_id"])
+        if "matched_chunks" in row:
+            value += (row["matched_chunks"], row["left_chunks"], row["right_chunks"])
+    else:
+        value = row
+    left, right, score, left_embedding, right_embedding, *coverage = value
+    if left > right:
+        value = (right, left, score, right_embedding, left_embedding)
+        if coverage:
+            matched, left_count, right_count = coverage
+            value += (matched, right_count, left_count)
+    return value
+
+
 class Stopped(Exception):
     pass
 
@@ -110,13 +127,16 @@ def check_state(row, token):
 RESULT_MERGE = """
 WITH applied AS (
  INSERT INTO {pairs} AS p
- (id,run_id,left_id,right_id,similarity,left_embedding_id,right_embedding_id,status)
- SELECT %s||':'||gen_random_uuid()::text,%s,left_id,right_id,similarity,left_embedding_id,right_embedding_id,'pending'
+ (id,run_id,left_id,right_id,similarity,left_embedding_id,right_embedding_id,
+  matched_chunks,left_chunks,right_chunks,status)
+ SELECT %s||':'||gen_random_uuid()::text,%s,left_id,right_id,similarity,left_embedding_id,right_embedding_id,
+        matched_chunks,left_chunks,right_chunks,'pending'
  FROM scan_result_stage WHERE true
  ORDER BY left_id COLLATE "C",right_id COLLATE "C"
  ON CONFLICT (run_id,left_id,right_id) DO UPDATE SET
  similarity=excluded.similarity,left_embedding_id=excluded.left_embedding_id,
- right_embedding_id=excluded.right_embedding_id
+ right_embedding_id=excluded.right_embedding_id,matched_chunks=excluded.matched_chunks,
+ left_chunks=excluded.left_chunks,right_chunks=excluded.right_chunks
  WHERE excluded.similarity>p.similarity OR
    (excluded.similarity=p.similarity AND
     ROW(excluded.left_embedding_id COLLATE "C",excluded.right_embedding_id COLLATE "C")
@@ -187,7 +207,8 @@ class BulkWriter:
                 raise ValueError("COPY 结果写入需要 PostgreSQL 18 或更高版本")
             self.conn.execute("""CREATE TEMP TABLE scan_result_stage (
                 left_id text,right_id text,similarity float8,
-                left_embedding_id text,right_embedding_id text
+                left_embedding_id text,right_embedding_id text,
+                matched_chunks int,left_chunks int,right_chunks int
             ) ON COMMIT DELETE ROWS""")
             self.conn.execute("""CREATE TEMP TABLE scan_snapshot_stage (
                 paragraph_id text,data json,chunks bigint
@@ -246,8 +267,8 @@ class BulkWriter:
     def _copy(self, kind, rows):
         if kind == "results":
             query = "COPY scan_result_stage FROM STDIN (FORMAT BINARY)"
-            types = ["text","text","float8","text","text"]
-            values = rows
+            types = ["text","text","float8","text","text","int4","int4","int4"]
+            values = (row if len(row) == 8 else (*row, None, None, None) for row in rows)
         else:
             query = "COPY scan_snapshot_stage FROM STDIN (FORMAT BINARY)"
             types = ["text","json","int8"]
@@ -329,13 +350,7 @@ class BulkWriter:
         with measure("aggregate", "批内合并最高分"):
             pending = {}
             for row in rows:
-                if isinstance(row,dict):
-                    value=(row["left_id"],row["right_id"],float(row["similarity"]),row["left_embedding_id"],row["right_embedding_id"])
-                else:
-                    value=row
-                left,right,score,le,re=value
-                if left>right:
-                    value=(right,left,score,re,le)
+                value = match_values(row)
                 old=pending.get(value[:2])
                 if old is None or value[2]>old[2] or (value[2]==old[2] and value[3:]<old[3:]):
                     pending[value[:2]]=value
@@ -345,8 +360,10 @@ class BulkWriter:
             frozen=sorted(pending.values(),key=lambda row:row[:2])
         with measure("digest", "计算冻结批次摘要"):
             digest=hashlib.sha256(b"results")
-            for left,right,score,le,re in frozen:
+            for left,right,score,le,re,*coverage in frozen:
                 digest.update(left.encode()+b"\0"+right.encode()+b"\0"+struct.pack("!d",score)+le.encode()+b"\0"+re.encode()+b"\0")
+                if coverage:
+                    digest.update(struct.pack("!iii", *coverage))
         delta=self._apply("results",frozen,digest.hexdigest())
         count("result_batches")
         count("submitted_pairs",delta["rows"])

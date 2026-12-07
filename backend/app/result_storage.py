@@ -43,6 +43,9 @@ def models_for_run(run_id):
         Column("similarity", Float, nullable=False),
         Column("left_embedding_id", String(128), nullable=False),
         Column("right_embedding_id", String(128), nullable=False),
+        Column("matched_chunks", Integer),
+        Column("left_chunks", Integer),
+        Column("right_chunks", Integer),
         Column("status", String(30), nullable=False, default="pending"),
         UniqueConstraint("run_id", "left_id", "right_id"),
     )

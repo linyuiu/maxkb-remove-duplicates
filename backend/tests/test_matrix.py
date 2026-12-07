@@ -177,3 +177,55 @@ def test_invalid_binary_vectors_are_rejected(raw):
         with pytest.raises(ValueError):
             add(store, 0, raw)
         assert store.count == 0
+
+
+@pytest.mark.parametrize("block", [1, 3, 64])
+@pytest.mark.parametrize("short_count,matched,coverage,qualifies", [
+    (2, 1, 0.8, False),
+    (2, 2, 0.8, True),
+    (3, 2, 0.8, True),
+    (4, 2, 0.8, False),
+    (4, 3, 0.8, True),
+    (4, 3, 0.875, False),
+    (4, 3, 1, False),
+    (5, 4, 0.8, True),
+    (5, 4, 0.81, False),
+    (10, 8, 0.8, True),
+    (10, 7, 0.8, False),
+])
+def test_coverage_uses_shorter_paragraph_and_combines_blocks(block, short_count, matched, coverage, qualifies):
+    vectors = np.eye(11)
+    with VectorStore() as store:
+        # The shorter paragraph sorts last, so coverage counts must be reoriented.
+        for i in range(10):
+            add(store, i, vectors[i], "long")
+            if i < short_count:
+                add(store, i + 10, vectors[i if i < matched else 10], "short")
+        store.prepare_paragraphs()
+        rows = []
+        assert compare(store, threshold=0.9, min_coverage=coverage,
+                       exclude_same_document=False, block_size=block, threads=1,
+                       consume=rows.extend, checkpoint=lambda *_: None) == 10 * short_count
+        if qualifies:
+            assert [(row["left_id"], row["right_id"], row["matched_chunks"],
+                     row["left_chunks"], row["right_chunks"], row["similarity"])
+                    for row in rows] == [("long", "short", matched, 10, short_count, 1)]
+        else:
+            assert rows == []
+
+
+def test_one_to_one_coverage_disallows_reuse_and_finds_augmenting_paths():
+    with VectorStore() as store:
+        add(store, 0, [1, 1, 0], "a")
+        add(store, 1, [1, 0, 0], "a")
+        add(store, 2, [1, 0, 0], "b")
+        add(store, 3, [0, 1, 0], "b")
+        add(store, 4, [1, 0, 0], "c")
+        add(store, 5, [0, 0, 1], "c")
+        add(store, 6, [1, 0, 0], "single")
+        store.prepare_paragraphs()
+        rows = []
+        compare(store, threshold=0.7, min_coverage=0.8, exclude_same_document=False,
+                block_size=2, threads=1, consume=rows.extend, checkpoint=lambda *_: None)
+        counts = {(row["left_id"], row["right_id"]): row["matched_chunks"] for row in rows}
+        assert counts == {("a", "b"): 2, ("a", "single"): 1, ("b", "single"): 1, ("c", "single"): 1}

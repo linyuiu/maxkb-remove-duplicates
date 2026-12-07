@@ -321,3 +321,15 @@ def test_failed_run_deletion_waits_for_inflight_writer_without_deadlock(snapshot
         if delete_thread.ident is not None:
             delete_thread.join(5)
         event.remove(db.engine, "before_cursor_execute", observe)
+
+
+def test_coverage_survives_pipeline_and_binary_copy(snapshot_db):
+    row = match() | {"left_id": "z", "right_id": "a", "matched_chunks": 4,
+                     "left_chunks": 4, "right_chunks": 10}
+    with BulkWriter("run", "token") as writer:
+        with ResultPipeline(writer) as pipeline:
+            pipeline.submit([row])
+    with snapshot_db.sessions() as s:
+        pair = s.scalar(select(Pair))
+        assert (pair.left_id, pair.right_id, pair.matched_chunks,
+                pair.left_chunks, pair.right_chunks) == ("a", "z", 4, 10, 4)

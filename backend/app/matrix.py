@@ -1,5 +1,6 @@
 """Exhaustive cosine comparison with bounded arrays and temporary disk snapshots."""
 
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -89,6 +90,7 @@ class VectorBlock:
     paragraph_ids: list
     paragraph_keys: np.ndarray
     document_keys: np.ndarray
+    chunk_counts: list[int]
 
 
 class VectorStore:
@@ -235,8 +237,9 @@ class VectorStore:
                 offset += size_read
         with measure("metadata", "读取本地块索引及组装"):
             rows = self.db.execute("""
-                SELECT c.embedding_id, p.source_id, c.paragraph_key, c.document_key
+                SELECT c.embedding_id, p.source_id, c.paragraph_key, c.document_key, n.chunks
                 FROM chunks c JOIN groups p ON p.id=c.paragraph_key
+                LEFT JOIN paragraph_counts n ON n.paragraph_key=c.paragraph_key
                 WHERE c.ordinal>=? AND c.ordinal<? ORDER BY c.ordinal
             """, (start, start + size)).fetchall()
             if len(rows) != size:
@@ -245,17 +248,106 @@ class VectorStore:
                 values, [r[0] for r in rows], [r[1] for r in rows],
                 np.array([r[2] for r in rows], dtype=np.int64),
                 np.array([r[3] for r in rows], dtype=np.int64),
+                [r[4] for r in rows],
             )
 
 
+def matching_size(roots, neighbors, check):
+    """Find a maximum one-to-one matching by augmenting paths."""
+    matched_left, matched_right = {}, {}
+    for root in roots:
+        check()
+        queue = deque([root])
+        reached_by = {}
+        while queue:
+            left = queue.popleft()
+            for index, right in enumerate(neighbors(left)):
+                if index % 1024 == 0:
+                    check()
+                if right in reached_by:
+                    continue
+                reached_by[right] = left
+                if right in matched_right:
+                    queue.append(matched_right[right])
+                    continue
+                # Flip the path from the free right chunk back to the free root.
+                while right is not None:
+                    left = reached_by[right]
+                    previous = matched_left.get(left)
+                    matched_left[left] = right
+                    matched_right[right] = left
+                    right = previous
+                queue.clear()
+                break
+    return len(matched_left)
+
+
+def covered_pairs(db, min_coverage, check):
+    pairs = db.execute("""
+        SELECT short_key,long_key,max(score)
+        FROM coverage_edges GROUP BY short_key,long_key
+    """)
+    for short_key, long_key, score in pairs:
+        check()
+        key = (short_key, long_key)
+        short_id, long_id, short_count, long_count = db.execute("""
+            SELECT p.source_id,q.source_id,a.chunks,b.chunks
+            FROM paragraph_counts a JOIN groups p ON p.id=a.paragraph_key
+            JOIN paragraph_counts b ON b.paragraph_key=?
+            JOIN groups q ON q.id=b.paragraph_key
+            WHERE a.paragraph_key=?
+        """, (long_key, short_key)).fetchone()
+        roots = db.execute("""
+            SELECT DISTINCT short_chunk FROM coverage_edges WHERE short_key=? AND long_key=?
+        """, key)
+
+        def neighbors(chunk):
+            return (row[0] for row in db.execute("""
+                SELECT long_chunk FROM coverage_edges WHERE short_key=? AND long_key=? AND short_chunk=?
+            """, (*key, chunk)))
+
+        matched = matching_size((row[0] for row in roots), neighbors, check)
+        if short_count <= 4:
+            required = math.floor(short_count * min_coverage + 0.5)
+            if matched < required:
+                continue
+        elif matched / short_count < min_coverage:
+            continue
+        # Ties follow the same canonical embedding-ID order as the matrix path.
+        reverse = short_id > long_id
+        score_order = "b.embedding_id,a.embedding_id" if reverse else "a.embedding_id,b.embedding_id"
+        short_e, long_e = db.execute(f"""
+            SELECT a.embedding_id,b.embedding_id FROM coverage_edges e
+            JOIN chunks a ON a.ordinal=e.short_chunk JOIN chunks b ON b.ordinal=e.long_chunk
+            WHERE e.short_key=? AND e.long_key=? AND e.score=?
+            ORDER BY {score_order} LIMIT 1
+        """, (*key, score)).fetchone()
+        if reverse:
+            short_id, long_id = long_id, short_id
+            short_e, long_e = long_e, short_e
+            short_count, long_count = long_count, short_count
+        yield dict(left_id=short_id, right_id=long_id, similarity=score,
+                   left_embedding_id=short_e, right_embedding_id=long_e,
+                   matched_chunks=matched, left_chunks=short_count, right_chunks=long_count)
+
+
 def compare(store, *, threshold, exclude_same_document, block_size, threads,
-            consume, checkpoint):
+            consume, checkpoint, min_coverage=None):
     """Visit each unordered chunk pair once, streaming at most 500 unique pairs.
 
     checkpoint(completed_comparisons, completed_chunks) is also the cancellation
     boundary. BLAS uses one bounded thread pool, never nested Python worker pools.
     """
     completed = 0
+    if min_coverage is not None:
+        # Chunk edges for multi-chunk paragraph pairs can span many matrix blocks.
+        store.db.execute("""
+            CREATE TEMP TABLE coverage_edges (
+                short_key INTEGER, long_key INTEGER,
+                short_chunk INTEGER, long_chunk INTEGER, score REAL,
+                PRIMARY KEY (short_key,long_key,short_chunk,long_chunk)
+            ) WITHOUT ROWID
+        """)
     with threadpool_limits(limits=threads, user_api="blas"):
         for a_start in range(0, store.count, block_size):
             a = store.read_block(a_start, block_size)
@@ -268,6 +360,7 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                 with measure("filter", "阈值过滤及段落对聚合"):
                     np.clip(scores, -1.0, 1.0, out=scores)
                     pending = {}
+                    edges = []
                     for i, row in enumerate(scores):
                         # Normalize tiny endpoint rounding errors (e.g. an exact duplicate).
                         row[np.abs(row - 1.0) <= 8 * np.finfo(np.float64).eps] = 1.0
@@ -279,12 +372,30 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                         completed += int(np.count_nonzero(valid))
                         valid &= row >= threshold
                         for j in np.flatnonzero(valid):
+                            score = float(row[j])
+                            if min_coverage is not None:
+                                left_count, right_count = a.chunk_counts[i], b.chunk_counts[j]
+                                if min(left_count, right_count) > 1:
+                                    left_key, right_key = int(a.paragraph_keys[i]), int(b.paragraph_keys[j])
+                                    left_chunk, right_chunk = a_start + i, b_start + int(j)
+                                    if (left_count, left_key) > (right_count, right_key):
+                                        left_key, right_key = right_key, left_key
+                                        left_chunk, right_chunk = right_chunk, left_chunk
+                                    edges.append((left_key, right_key, left_chunk, right_chunk, score))
+                                    if len(edges) >= RESULT_BATCH:
+                                        store.db.executemany("INSERT INTO coverage_edges VALUES (?,?,?,?,?)", edges)
+                                        edges.clear()
+                                    continue
                             left, right = a.paragraph_ids[i], b.paragraph_ids[j]
                             left_e, right_e = a.embedding_ids[i], b.embedding_ids[j]
                             if left > right:
                                 left, right, left_e, right_e = right, left, right_e, left_e
-                            match = dict(left_id=left, right_id=right, similarity=float(row[j]),
+                                if min_coverage is not None:
+                                    left_count, right_count = right_count, left_count
+                            match = dict(left_id=left, right_id=right, similarity=score,
                                          left_embedding_id=left_e, right_embedding_id=right_e)
+                            if min_coverage is not None:
+                                match.update(matched_chunks=1, left_chunks=left_count, right_chunks=right_count)
                             key = (left, right)
                             old = pending.get(key)
                             if old is None or match["similarity"] > old["similarity"] or (
@@ -297,10 +408,23 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                                 pending.clear()
                         if i % 64 == 0:
                             checkpoint(completed, a_start)
+                    if edges:
+                        store.db.executemany("INSERT INTO coverage_edges VALUES (?,?,?,?,?)", edges)
                     if pending:
                         consume(list(pending.values()))
                 del row, scores, b, pending
                 checkpoint(completed, min(a_start + block_size, store.count)
                            if b_start == a_start else a_start)
             del a
+    if min_coverage is not None:
+        with measure("coverage", "计算一对一匹配覆盖率"):
+            batch = []
+            for match in covered_pairs(store.db, min_coverage, lambda: checkpoint(completed, store.count)):
+                batch.append(match)
+                if len(batch) >= RESULT_BATCH:
+                    consume(batch)
+                    batch = []
+            if batch:
+                consume(batch)
+            store.db.execute("DROP TABLE coverage_edges")
     return completed

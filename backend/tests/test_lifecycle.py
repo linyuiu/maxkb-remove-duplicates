@@ -72,7 +72,7 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
         ).scalar()
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-            == "0011"
+            == "0012"
         )
     dsn = "host=127.0.0.1 port=15439 dbname=postgres user=postgres password=postgres sslmode=disable"
     model = str(uuid4())
@@ -207,7 +207,8 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
         user,
     )
     assert saved["enabled"] and saved["cron"] == "0 0 * * *"
-    changed = scheduled.model_copy(update={"cron": "0 3 * * *"})
+    assert saved["min_coverage"] == 0.8
+    changed = scheduled.model_copy(update={"cron": "0 3 * * *", "min_coverage": 0.65})
     with pytest.raises(HTTPException):
         main.edit_task(saved["id"], changed, user)
     edit_preview = main.preview_schedule(changed, task_id=saved["id"], user=user)
@@ -219,6 +220,7 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
         user,
     )
     assert updated["cron"] == "0 3 * * *"
+    assert updated["min_coverage"] == 0.65
     assert updated["created_at"] == saved["created_at"]
     with sessions() as s:
         ordered_tasks = main.tasks(s=s, user=user)
@@ -262,6 +264,7 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
     confirmed = main.run_task(
         task_id, main.ConfirmScan(estimate_id=preview["estimate_id"]), user
     )
+    assert confirmed["config"]["min_coverage"] == 0.8
     rid = confirmed["id"]
     assert (
         main.run_task(
@@ -361,6 +364,8 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
             run = s.get(Run, rid)
             pair = s.scalar(select(Pair).where(Pair.run_id == rid))
             assert pair.id == pair_id_before and pair.similarity == pytest.approx(1)
+            assert pair.matched_chunks == 1
+            assert sorted((pair.left_chunks, pair.right_chunks)) == [1, 3]
             assert run.comparisons_done == run.comparisons_total == 7
     with db.transaction() as s:
         run = s.get(Run, rid)
