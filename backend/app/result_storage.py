@@ -46,12 +46,16 @@ def models_for_run(run_id):
         Column("matched_chunks", Integer),
         Column("left_chunks", Integer),
         Column("right_chunks", Integer),
+        Column("text_rank", Integer),
+        Column("text_comparison", JSON),
         Column("status", String(30), nullable=False, default="pending"),
         UniqueConstraint("run_id", "left_id", "right_id"),
     )
     for column in ("left_id", "right_id", "status"):
         Index(f"{names['pairs']}_{column}", pairs.c[column])
     Index(f"{names['pairs']}_score", pairs.c.similarity.desc(), pairs.c.id)
+    Index(f"{names['pairs']}_text_rank", pairs.c.text_rank.desc(),
+          pairs.c.similarity.desc(), pairs.c.id, postgresql_where=pairs.c.text_rank.is_not(None))
     decisions = Table(
         names["decisions"], metadata,
         Column("id", String(36), primary_key=True, default=lambda: str(uuid4())),

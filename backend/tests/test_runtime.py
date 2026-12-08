@@ -8,6 +8,7 @@ def test_api_background_threads_run_queue_and_schedule_then_stop(monkeypatch):
     claimed = threading.Event()
     scheduled = threading.Event()
     entered = threading.Event()
+    refinement_checked = threading.Event()
     released = []
 
     def claim():
@@ -27,11 +28,13 @@ def test_api_background_threads_run_queue_and_schedule_then_stop(monkeypatch):
         runtime.scanning, "release_for_restart", lambda *job: released.append(job)
     )
     monkeypatch.setattr(runtime.jobs, "tick", scheduled.set)
+    monkeypatch.setattr(runtime.text_refinement, "process_next", lambda *_: refinement_checked.set())
     runner = runtime.BackgroundRuntime()
     runner.start()
     try:
         assert entered.wait(2) and scheduled.wait(2)
-        assert len(runner.threads) == 2
+        assert refinement_checked.wait(2)
+        assert len(runner.threads) == 3
     finally:
         runner.stop()
     assert all(not t.is_alive() for t in runner.threads)

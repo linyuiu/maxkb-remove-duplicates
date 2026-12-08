@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select, delete, func, text, or_
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import aliased
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from .db import Session, transaction
 from .models import (
@@ -19,6 +20,7 @@ from .models import (
     Run,
     ScanResultStorage,
     ScanParagraphRef,
+    ScanTextRefinement,
     Operation,
     now,
     ScanEstimate,
@@ -45,6 +47,8 @@ from .maxkb_api import (
 )
 from .source_operations import execute_operation
 from .result_storage import result_models, get_pair
+from .text_comparison import BODY_EDGE_WHITESPACE
+from .text_refinement import queue as queue_text_refinement, progress as text_refinement_progress
 
 
 @asynccontextmanager
@@ -786,6 +790,53 @@ def run_knowledge(run_id: str, s=Depends(db), user=Depends(auth)):
     return [dict(row) for row in s.execute(query).mappings()]
 
 
+@app.post("/api/runs/{run_id}/text-refinement")
+def refine_run_text(run_id: str, user=Depends(auth)):
+    with transaction() as s:
+        run = get(s, Run, run_id)
+        result_models(s, run_id)
+        if run.state != "succeeded":
+            raise HTTPException(409, "扫描完成后可进行原文精排")
+        queue_text_refinement(s, run_id)
+    return {"ok": True}
+
+
+@app.get("/api/runs/{run_id}/text-refinement")
+def get_run_text_refinement(run_id: str, s=Depends(db), user=Depends(auth)):
+    return text_refinement_progress(s.get(ScanTextRefinement, run_id))
+
+
+def pair_has_full_body_match(Pair, ParagraphSnapshot):
+    left = aliased(ParagraphSnapshot)
+    right = aliased(ParagraphSnapshot)
+    left_body = func.btrim(left.data["content"].as_string(), BODY_EDGE_WHITESPACE)
+    right_body = func.btrim(right.data["content"].as_string(), BODY_EDGE_WHITESPACE)
+    return (
+        select(1)
+        .select_from(left)
+        .join(right, right.paragraph_id == Pair.right_id)
+        .where(
+            left.paragraph_id == Pair.left_id,
+            left_body != "",
+            right_body != "",
+            or_(func.strpos(left_body, right_body) > 0, func.strpos(right_body, left_body) > 0),
+        )
+        .correlate(Pair)
+        .exists()
+    )
+
+
+def containing_side(left, right):
+    left_body = (left.get("content") or "").strip(BODY_EDGE_WHITESPACE)
+    right_body = (right.get("content") or "").strip(BODY_EDGE_WHITESPACE)
+    if left_body and right_body and left_body != right_body:
+        if right_body in left_body:
+            return "left"
+        if left_body in right_body:
+            return "right"
+    return None
+
+
 @app.get("/api/runs/{run_id}/pairs")
 def pairs(
     run_id: str,
@@ -794,13 +845,24 @@ def pairs(
     knowledge_id: str = "",
     document: str = "",
     min_score: float = 0,
+    hide_single_chunk: bool = False,
+    hide_text_local: bool = False,
     s=Depends(db),
     user=Depends(auth),
 ):
     run = get(s, Run, run_id)
     models = result_models(s, run_id)
     Pair, ParagraphSnapshot = models.Pair, models.ParagraphSnapshot
+    refinement = s.get(ScanTextRefinement, run_id)
+    refined = refinement is not None and refinement.state == "succeeded"
     q = select(Pair).where(Pair.run_id == run_id, Pair.similarity >= min_score)
+    if refined:
+        q = q.where(Pair.text_rank > 0 if hide_text_local else Pair.text_rank.is_not(None))
+    elif hide_single_chunk:
+        q = q.where(or_(
+            Pair.matched_chunks.is_distinct_from(1),
+            pair_has_full_body_match(Pair, ParagraphSnapshot),
+        ))
     if status:
         q = q.where(Pair.status == status)
     if knowledge_id or document:
@@ -819,8 +881,11 @@ def pairs(
             )
         q = q.where(Pair.left_id.in_(ids) | Pair.right_id.in_(ids))
     total = s.scalar(select(func.count()).select_from(q.subquery()))
+    score_order = (Pair.similarity.desc(), Pair.id)
+    if refined:
+        score_order = (Pair.text_rank.desc(), *score_order)
     rows = s.scalars(
-        q.order_by(Pair.similarity.desc(), Pair.id)
+        q.order_by(*score_order)
         .offset(max(0, page - 1) * 20)
         .limit(20)
     ).all()
@@ -834,18 +899,20 @@ def pairs(
             )
         )
     }
-    return {
-        "run": serialize(run),
-        "total": total,
-        "items": [
-            {
-                **serialize(r),
-                "left": snapshots[r.left_id],
-                "right": snapshots[r.right_id],
-            }
-            for r in rows
-        ],
-    }
+    items = []
+    for row in rows:
+        left, right = snapshots[row.left_id], snapshots[row.right_id]
+        items.append({
+            **serialize(row),
+            "left": left,
+            "right": right,
+            "containing_side": (
+                row.text_comparison.get("containing_side") if row.text_comparison
+                else containing_side(left, right)
+            ),
+        })
+    return {"run": serialize(run), "total": total, "items": items,
+            "text_refinement": text_refinement_progress(refinement)}
 
 
 class ReviewBody(BaseModel):

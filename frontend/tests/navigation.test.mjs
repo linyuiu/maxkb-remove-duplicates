@@ -19,7 +19,9 @@ assert.deepEqual(parseRoute('#/ingestion/unknown'),{feature:'duplicates',page:'r
 const app=readFileSync(new URL('../src/App.vue',import.meta.url),'utf8');
 const start=app.indexOf('let applyingRoute =');
 const end=app.indexOf('let timer:',start);
-const block=ts.transpileModule(app.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const pairDefaults=app.slice(app.indexOf('const defaultPairFilter ='),app.indexOf('const filter = ref('));
+const pairParams=app.slice(app.indexOf('function pairQueryParams('),app.indexOf('async function loadPairs('));
+const block=ts.transpileModule(pairDefaults+pairParams+app.slice(start,end),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 const feature=ref('duplicates'),ingestionPage=ref('workbench'),tab=ref('runs'),selectedRun=ref(null);
 const operations=ref([]),operationPage=ref(1),user=ref('admin'),ready=ref(true);
 const browser={location:{hash:'#/ingestion/mineru'},history:{
@@ -43,5 +45,8 @@ assert.equal(tab.value,'operations');assert.equal(operations.value[0].id,'op');
 browser.location.hash='#/duplicates/runs/abc-123';await controller.restoreRoute();
 assert.equal(selectedRun.value.id,'abc-123');
 assert.equal(browser.location.hash,'#/duplicates/runs/abc-123');
-assert(calls.some(path=>path.includes('abc-123/pairs')));
+const pairRequest=calls.find(path=>path.includes('abc-123/pairs'));
+const pairFilters=new URL(pairRequest,'https://test.local').searchParams;
+assert.equal(pairFilters.get('page'),'1');
+assert.equal(pairFilters.get('hide_single_chunk'),'true');
 console.log('Browser routes restore ingestion pages, operations and scan details');

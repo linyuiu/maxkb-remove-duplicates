@@ -132,6 +132,16 @@ class ScanTiming(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
+class ScanTextRefinement(Base):
+    __tablename__ = "scan_text_refinements"
+    run_id: Mapped[str] = mapped_column(ForeignKey("scan_runs.id", ondelete="CASCADE"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    processed: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    cursor_left: Mapped[str] = mapped_column(String(36), default="", server_default="")
+    cursor_right: Mapped[str] = mapped_column(String(36), default="", server_default="")
+    error: Mapped[str | None] = mapped_column(Text)
+
+
 class ScanResultStorage(Base):
     __tablename__ = "scan_result_storage"
     run_id: Mapped[str] = mapped_column(ForeignKey("scan_runs.id"), primary_key=True)

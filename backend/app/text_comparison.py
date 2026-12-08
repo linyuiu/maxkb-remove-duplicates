@@ -1,0 +1,166 @@
+"""Bounded literal comparison of stored paragraph bodies."""
+
+from difflib import SequenceMatcher
+import re
+
+BODY_EDGE_WHITESPACE = " \t\r\n\f\v"
+MAX_ALIGN_CHARS = 16_384
+MAX_CLAUSES = 256
+MAX_CLAUSE_CHARS = 512
+MAX_DIFF_WORK = 300_000
+MAX_EVIDENCE = 4
+EVIDENCE_CHARS = 100
+NEAR_COVERAGE = 0.85
+BOUNDARIES = "。！？!?；;\n"
+CLAUSE_END = re.compile(r"(?<=[。！？!?；;\n])")
+KEY_TERMS = re.compile(
+    r"[+−-]?\d+(?:[.,]\d+)*(?:[ \t]*(?:%|％|小时|分钟|工作日|天|日|个月|月|年|秒|元|米|公斤|克|次|个))?"
+    r"|[零〇一二两三四五六七八九十百千万亿]+(?:小时|分钟|工作日|天|日|个月|月|年|秒|元|米|公斤|克|次|个)"
+    r"|不再|不得|禁止|无需|不必|不可|不能|不允许|不支持|未满|未|无|不"
+    r"|仅限|仅|必须|至少|至多|除非"
+)
+RANKS = {"exact": 4, "contains": 3, "near": 2, "difference": 1, "review": 1, "local": 0}
+
+
+def normalize_body(body):
+    return (body or "").replace("\r\n", "\n").replace("\r", "\n").strip(BODY_EDGE_WHITESPACE)
+
+
+def excerpt(text):
+    if len(text) <= EVIDENCE_CHARS:
+        return text
+    half = EVIDENCE_CHARS // 2
+    return text[:half] + "…" + text[-half:]
+
+
+def bounded_containment(long_body, short_body):
+    """Locate a complete clause, keeping a word embedded in a negation out."""
+    start = 0
+    for _ in range(64):
+        start = long_body.find(short_body, start)
+        if start < 0:
+            return None
+        end = start + len(short_body)
+        before = start - 1
+        while before >= 0 and long_body[before] in " \t":
+            before -= 1
+        after = end
+        while after < len(long_body) and long_body[after] in " \t":
+            after += 1
+        if (before < 0 or long_body[before] in BOUNDARIES) and (
+            after == len(long_body) or short_body[-1] in BOUNDARIES or long_body[after] in BOUNDARIES
+        ):
+            return start
+        start += 1
+    return None
+
+
+def key_terms(clause):
+    return [term.replace(" ", "").replace("\t", "") for term in KEY_TERMS.findall(clause)]
+
+
+def common_edges(left, right):
+    limit = min(len(left), len(right))
+    prefix = suffix = 0
+    while prefix < limit and left[prefix] == right[prefix]:
+        prefix += 1
+    while suffix < limit - prefix and left[-1 - suffix] == right[-1 - suffix]:
+        suffix += 1
+    return prefix, suffix
+
+
+def compare_bodies(left, right):
+    """Compare normalized bodies, with comparison coverage for each side."""
+    if not left or not right:
+        return {"kind": "review", "reason": "empty"}
+    if left == right:
+        return {"kind": "exact", "left_coverage": 1, "right_coverage": 1}
+
+    if len(left) != len(right):
+        left_longer = len(left) > len(right)
+        long_body, short_body = (left, right) if left_longer else (right, left)
+        start = bounded_containment(long_body, short_body)
+        if start is not None:
+            end = start + len(short_body)
+            coverage = len(short_body) / len(long_body)
+            return {
+                "kind": "contains",
+                "containing_side": "left" if left_longer else "right",
+                "left_coverage": coverage if left_longer else 1,
+                "right_coverage": 1 if left_longer else coverage,
+                "location": [start, end],
+                "match": excerpt(short_body),
+                "before": long_body[max(0, start - EVIDENCE_CHARS):start],
+                "after": long_body[end:end + EVIDENCE_CHARS],
+            }
+
+    if max(len(left), len(right)) > MAX_ALIGN_CHARS:
+        return {"kind": "review", "reason": "limit"}
+    left_clauses = CLAUSE_END.split(left)
+    right_clauses = CLAUSE_END.split(right)
+    if max(len(left_clauses), len(right_clauses)) > MAX_CLAUSES:
+        return {"kind": "review", "reason": "limit"}
+
+    common = 0
+    work_left = MAX_DIFF_WORK
+    limited = False
+    changes = []
+    critical = []
+    alignment = SequenceMatcher(None, left_clauses, right_clauses, autojunk=False)
+    for tag, i, j, k, m in alignment.get_opcodes():
+        if tag == "equal":
+            common += sum(map(len, left_clauses[i:j]))
+            continue
+        if tag != "replace":
+            if len(changes) < MAX_EVIDENCE:
+                changes.append({"left_change": excerpt("".join(left_clauses[i:j])),
+                                "right_change": excerpt("".join(right_clauses[k:m]))})
+            continue
+        changed = zip(left_clauses[i:j], right_clauses[k:m]) if j - i == m - k else [
+            ("".join(left_clauses[i:j]), "".join(right_clauses[k:m])),
+        ]
+        for a, b in changed:
+            prefix, suffix = common_edges(a, b)
+            a_middle = a[prefix:len(a) - suffix]
+            b_middle = b[prefix:len(b) - suffix]
+            common += prefix + suffix
+            work = len(a_middle) * len(b_middle)
+            if max(len(a_middle), len(b_middle)) > MAX_CLAUSE_CHARS or work > work_left:
+                limited = True
+                continue
+            work_left -= work
+            diff = SequenceMatcher(None, a_middle, b_middle, autojunk=False)
+            shared_middle = sum(block.size for block in diff.get_matching_blocks())
+            common += shared_middle
+            same = prefix + suffix + shared_middle
+            important = 2 * same >= 0.55 * (len(a) + len(b)) and key_terms(a) != key_terms(b)
+            found = critical if important else changes
+            for op, a_start, a_end, b_start, b_end in diff.get_opcodes():
+                if op == "equal" or len(found) >= MAX_EVIDENCE:
+                    continue
+                a_start, a_end = a_start + prefix, a_end + prefix
+                b_start, b_end = b_start + prefix, b_end + prefix
+                found.append({
+                    "left": excerpt(a[max(0, a_start - 22):min(len(a), a_end + 22)]),
+                    "right": excerpt(b[max(0, b_start - 22):min(len(b), b_end + 22)]),
+                    "left_change": excerpt(a[a_start:a_end]),
+                    "right_change": excerpt(b[b_start:b_end]),
+                })
+
+    left_coverage, right_coverage = common / len(left), common / len(right)
+    if critical:
+        kind = "difference"
+    elif limited:
+        kind = "review"
+    elif min(left_coverage, right_coverage) >= NEAR_COVERAGE:
+        kind = "near"
+    else:
+        kind = "local"
+    return {
+        "kind": kind,
+        "reason": "limit" if limited else None,
+        "left_coverage": None if limited else left_coverage,
+        "right_coverage": None if limited else right_coverage,
+        "differences": critical + changes[:MAX_EVIDENCE - len(critical)],
+        "critical": len(critical),
+    }

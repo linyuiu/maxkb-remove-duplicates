@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from . import scanning, jobs
+from . import scanning, jobs, text_refinement
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ class BackgroundRuntime:
         for name, target in [
             ("scan-queue", self.scan_loop),
             ("scan-schedule", self.schedule_loop),
+            ("text-refinement", self.text_refinement_loop),
         ]:
             thread = threading.Thread(name=name, target=target, daemon=True)
             self.threads.append(thread)
@@ -57,6 +58,16 @@ class BackgroundRuntime:
             except Exception:
                 log.exception("后台调度循环异常")
             self.stopped.wait(10)
+
+    def text_refinement_loop(self):
+        cache = text_refinement.BodyCache()
+        while not self.stopped.is_set():
+            try:
+                if not text_refinement.process_next(cache, self.stopped):
+                    self.stopped.wait(2)
+            except Exception:
+                log.exception("原文精排队列异常")
+                self.stopped.wait(5)
 
     def stop(self):
         self.stopped.set()

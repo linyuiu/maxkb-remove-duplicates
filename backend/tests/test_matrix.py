@@ -186,6 +186,8 @@ def test_invalid_binary_vectors_are_rejected(raw):
     (3, 2, 0.8, True),
     (4, 2, 0.8, False),
     (4, 3, 0.8, True),
+    (4, 2, 0.625, False),
+    (4, 3, 0.625, True),
     (4, 3, 0.875, False),
     (4, 3, 1, False),
     (5, 4, 0.8, True),

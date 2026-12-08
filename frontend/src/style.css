@@ -536,6 +536,42 @@ button:focus-visible {
   margin-left: auto;
 }
 .pair-heading > div:last-child .el-button + .el-button { margin-left: 0; }
+.pair-retention {
+  margin: 0;
+  padding: 10px 23px;
+  background: #f5f5f5;
+  color: #404040;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.pair-text-review {
+  padding: 12px 23px;
+  background: #f5f5f5;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.pair-text-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.pair-text-review p,
+.text-match-preview,
+.text-differences {
+  margin: 6px 0 0;
+}
+.text-differences {
+  padding-left: 20px;
+}
+.pair-text-review mark {
+  background: #ffe9ad;
+  color: #252525;
+  padding: 1px 2px;
+}
+.critical-difference mark {
+  background: #ffe0dd;
+}
 .score {
   font-size: 21px;
   font-weight: 500;

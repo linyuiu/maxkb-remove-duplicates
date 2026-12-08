@@ -72,7 +72,7 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
         ).scalar()
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-            == "0012"
+            == "0013"
         )
     dsn = "host=127.0.0.1 port=15439 dbname=postgres user=postgres password=postgres sslmode=disable"
     model = str(uuid4())

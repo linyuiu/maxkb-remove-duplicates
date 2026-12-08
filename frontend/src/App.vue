@@ -104,12 +104,24 @@ function openTiming(run: Row) {
   timingTarget.value = run;
   timingOpen.value = true;
 }
-const filter = ref({
+const defaultPairFilter = {
   status: "",
   knowledge_id: "",
   document: "",
   min_score: 0,
-});
+  hide_single_chunk: true,
+  hide_text_local: true,
+};
+const filter = ref({ ...defaultPairFilter });
+const textRefinement = computed(() => selectedRun.value?.text_refinement);
+const textReviewLabels: Record<string, string> = {
+  exact: "正文一致",
+  contains: "正文包含",
+  near: "原文高度重合 · 待核对",
+  difference: "关键文字差异 · 待核对",
+  review: "待人工核对",
+  local: "原文重合较低",
+};
 const editOpen = ref(false),
   editTarget = ref<Row>({}),
   live = ref<Row | null>(null),
@@ -564,24 +576,29 @@ async function deleteRun(row: Row) {
     ElMessage.success("扫描记录及结果已删除");
   });
 }
+function pairQueryParams(filters: typeof defaultPairFilter, pageNumber: number) {
+  return new URLSearchParams({
+    ...filters,
+    min_score: String(filters.min_score),
+    hide_single_chunk: String(filters.hide_single_chunk),
+    hide_text_local: String(filters.hide_text_local),
+    page: String(pageNumber),
+  });
+}
 async function loadPairs() {
   if (!selectedRun.value) return;
-  const params = new URLSearchParams({
-    ...filter.value,
-    min_score: String(filter.value.min_score),
-    page: String(page.value),
-  });
+  const params = pairQueryParams(filter.value, page.value);
   const runId = selectedRun.value.id;
   const data = await api("/runs/" + runId + "/pairs?" + params);
   if (selectedRun.value?.id !== runId) return;
-  selectedRun.value = data.run;
+  selectedRun.value = { ...data.run, text_refinement: data.text_refinement };
   results.value = data.items;
   total.value = data.total;
 }
 async function openRun(row: Row, initialPairs?: Row) {
-  selectedRun.value = row;
+  selectedRun.value = { ...row, text_refinement: initialPairs?.text_refinement };
   page.value = 1;
-  filter.value = { status: "", knowledge_id: "", document: "", min_score: 0 };
+  filter.value = { ...defaultPairFilter };
   resultKnowledge.value = [];
   resultWorkspaceNames.value = {};
   // Optional labels load independently of the result page.
@@ -608,6 +625,32 @@ async function openRun(row: Row, initialPairs?: Row) {
       loadingResultKnowledge.value = false;
     }
   });
+}
+function textRefinementActive(state?: string) {
+  return state === "queued" || state === "running";
+}
+async function startTextRefinement() {
+  const runId = selectedRun.value?.id;
+  if (!runId) return;
+  await action(async () => {
+    await post("/runs/" + runId + "/text-refinement");
+    if (selectedRun.value?.id === runId) await loadPairs();
+  });
+}
+async function refreshTextRefinement(run: Row) {
+  const progress = await api("/runs/" + run.id + "/text-refinement");
+  const selected = selectedRun.value;
+  if (!selected || selected.id !== run.id) return;
+  if (textRefinementActive(progress?.state)) {
+    selected.text_refinement = progress;
+  } else {
+    page.value = 1;
+    await loadPairs();
+  }
+}
+function formatTextCoverage(value: number) {
+  const percent = Number((value * 100).toFixed(2));
+  return value < 1 && percent === 100 ? ">99.99%" : `${percent}%`;
 }
 function formatPairSimilarity(pair: Row) {
   const similarity = pair.similarity;
@@ -774,7 +817,8 @@ async function restoreRoute() {
   if (!user.value || route.feature === "ingestion") return;
   try {
     if (route.runId) {
-      const data = await api("/runs/" + route.runId + "/pairs?page=1");
+      const params = pairQueryParams(defaultPairFilter, 1);
+      const data = await api("/runs/" + route.runId + "/pairs?" + params);
       if (request !== routeRequest || window.location.hash !== appliedHash) return;
       await openRun(data.run, data);
     } else if (route.page === "operations") {
@@ -817,8 +861,11 @@ onMounted(async () => {
     if (!user.value || busy.value) return;
     try {
       runs.value = await api("/runs?page=" + runPage.value);
-      if (selectedRun.value && selectedRun.value.state !== "succeeded")
+      if (selectedRun.value && selectedRun.value.state !== "succeeded") {
         await loadPairs();
+      } else if (selectedRun.value && textRefinementActive(textRefinement.value?.state)) {
+        await refreshTextRefinement(selectedRun.value);
+      }
     } catch {}
   }, 5000);
 });
@@ -1289,6 +1336,13 @@ onUnmounted(() => {
               <div>
                 <el-button @click="openTiming(selectedRun)">耗时分析</el-button>
                 <el-button @click="action(loadPairs)">刷新结果</el-button>
+                <el-button
+                  v-if="selectedRun.state === 'succeeded' && (!textRefinement || textRefinement.state === 'failed')"
+                  type="primary"
+                  :loading="busy"
+                  @click="startTextRefinement"
+                  >{{ textRefinement?.state === "failed" ? "重试原文精排" : "原文精排" }}</el-button
+                >
               </div>
             </div>
             <el-alert
@@ -1299,6 +1353,12 @@ onUnmounted(() => {
               v-if="selectedRun.state !== 'succeeded'"
               title="当前结果尚不完整，仅供查看；扫描成功后可进行人工处理。"
               type="warning"
+              :closable="false" />
+            <el-alert v-if="textRefinement?.error" :title="textRefinement.error" type="error" :closable="false" />
+            <el-alert
+              v-else-if="textRefinementActive(textRefinement?.state)"
+              :title="`原文精排 ${textRefinement.processed} / ${selectedRun.pair_count} 对`"
+              type="info"
               :closable="false" />
             <div class="filters">
               <el-select
@@ -1349,7 +1409,15 @@ onUnmounted(() => {
                 :max="1"
                 :step="0.01"
                 :precision="2"
-              /><el-button
+              /><el-checkbox
+                v-if="textRefinement?.state === 'succeeded'"
+                v-model="filter.hide_text_local">隐藏原文重合较低的结果</el-checkbox
+              ><el-checkbox
+                v-else
+                v-model="filter.hide_single_chunk"
+                title="仅命中 1 对时，保留正文一致或一侧完整包含另一侧的结果"
+                >隐藏单 chunk 疑似误报</el-checkbox
+              ><el-button
                 type="primary"
                 @click="
                   page = 1;
@@ -1360,6 +1428,9 @@ onUnmounted(() => {
             </div>
             <div class="result-count">
               共 {{ total }} 对相似段落
+              <span v-if="textRefinement?.state === 'succeeded'" class="muted"
+                >· 已精排 {{ textRefinement.processed }} 对候选</span
+              >
               <span class="muted"
                 >· 相似度阈值 {{ selectedRun.config.threshold }}</span
               >
@@ -1369,7 +1440,7 @@ onUnmounted(() => {
             </div>
             <el-empty
               v-if="!results.length"
-              description="当前范围没有相似段落对" />
+              :description="textRefinement?.state === 'succeeded' ? '当前筛选下没有原文结果' : '当前范围没有相似段落对'" />
             <article v-for="pair in results" :key="pair.id" class="pair">
               <div class="pair-heading">
                 <div>
@@ -1413,6 +1484,45 @@ onUnmounted(() => {
                   >
                 </div>
               </div>
+              <div v-if="pair.text_comparison" class="pair-text-review">
+                <div class="pair-text-summary">
+                  <strong>{{ textReviewLabels[pair.text_comparison.kind] }}</strong>
+                  <span v-if="pair.text_comparison.left_coverage != null" class="muted">
+                    原文覆盖 · 左 {{ formatTextCoverage(pair.text_comparison.left_coverage) }}
+                    · 右 {{ formatTextCoverage(pair.text_comparison.right_coverage) }}
+                  </span>
+                  <span v-if="pair.text_comparison.reason === 'limit'" class="muted">正文较长或差异较多，请核对原文</span>
+                  <span v-else-if="pair.text_comparison.reason === 'empty'" class="muted">一侧正文为空</span>
+                </div>
+                <div v-if="pair.text_comparison.kind === 'contains'">
+                  <p>{{ pair.containing_side === "left" ? "左" : "右" }}侧正文从第 {{ pair.text_comparison.location[0] + 1 }} 个字符起包含另一侧。核对前后文后，建议保留包含方。</p>
+                  <pre class="text-match-preview" dir="auto">{{ pair.text_comparison.before }}<mark>{{ pair.text_comparison.match }}</mark>{{ pair.text_comparison.after }}</pre>
+                </div>
+                <ul v-if="pair.text_comparison.differences?.length" class="text-differences">
+                  <li v-for="(difference, index) in pair.text_comparison.differences" :key="index"
+                    :class="{ 'critical-difference': index < pair.text_comparison.critical }">
+                    <div><mark>{{ difference.left_change || "（空）" }}</mark> → <mark>{{ difference.right_change || "（空）" }}</mark></div>
+                    <small v-if="difference.left || difference.right" class="muted">
+                      左「{{ difference.left }}」 · 右「{{ difference.right }}」
+                    </small>
+                  </li>
+                </ul>
+              </div>
+              <p v-else-if="pair.containing_side" class="pair-retention">
+                <template v-if="pair.containing_side === 'left'">
+                  左侧正文完整包含右侧正文，建议保留左侧。
+                </template>
+                <template v-else>右侧正文完整包含左侧正文，建议保留右侧。</template>
+              </p>
+              <p
+                v-else-if="
+                  pair.matched_chunks != null &&
+                  pair.left_chunks !== pair.right_chunks &&
+                  pair.matched_chunks === Math.min(pair.left_chunks, pair.right_chunks)
+                "
+                class="pair-retention">
+                chunk 较少的一侧全部命中。请核对{{ pair.left_chunks > pair.right_chunks ? "左" : "右" }}侧未命中的内容，保留独有信息。
+              </p>
               <div class="paragraphs">
                 <section v-for="side in ['left', 'right']" :key="side">
                   <div class="crumb">

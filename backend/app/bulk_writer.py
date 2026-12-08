@@ -438,6 +438,10 @@ class BulkWriter:
                     state=self.conn.execute(STATE_SQL,(self.run_id,)).fetchone()
                     check_state(state,self.token)
                     raise ValueError("运行完成校验不一致")
+                self.conn.execute(
+                    "INSERT INTO scan_text_refinements(run_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                    (self.run_id,),
+                )
                 self._commit()
                 return
             except (psycopg.OperationalError,psycopg.InterfaceError):
