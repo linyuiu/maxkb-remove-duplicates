@@ -9,17 +9,22 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import (
     Table, Column, String, Integer, Float, JSON, Text, DateTime,
-    ForeignKey, UniqueConstraint, Index, select, event,
+    ForeignKey, UniqueConstraint, Index, Boolean, false, literal_column, select, event,
 )
 from sqlalchemy.orm import registry
 
 from .models import Run, ScanResultStorage, ScanParagraphRef, now
 
 
+def exact_terms(table):
+    # Other search keys start with f (facts) or g (character grams).
+    return table.c.term < literal_column("'f'")
+
+
 def table_names(run_id):
     # Fixed-length, server-generated identifiers, independent of request/table input.
     suffix = sha256(run_id.encode()).hexdigest()[:32]
-    return {kind: f"scan_{kind}_{suffix}" for kind in ("pairs", "paragraphs", "decisions")}
+    return {kind: f"scan_{kind}_{suffix}" for kind in ("pairs", "paragraphs", "decisions", "terms")}
 
 
 @lru_cache(maxsize=128)
@@ -40,22 +45,26 @@ def models_for_run(run_id):
         Column("run_id", String(36), nullable=False, default=run_id),
         Column("left_id", String(36), nullable=False),
         Column("right_id", String(36), nullable=False),
-        Column("similarity", Float, nullable=False),
-        Column("left_embedding_id", String(128), nullable=False),
-        Column("right_embedding_id", String(128), nullable=False),
+        Column("similarity", Float),
+        Column("left_embedding_id", String(128)),
+        Column("right_embedding_id", String(128)),
         Column("matched_chunks", Integer),
         Column("left_chunks", Integer),
         Column("right_chunks", Integer),
+        Column("conflict_only", Boolean, nullable=False, server_default=false()),
         Column("text_rank", Integer),
         Column("text_comparison", JSON),
+        Column("text_group", String(16)),
+        Column("text_score", Float),
         Column("status", String(30), nullable=False, default="pending"),
         UniqueConstraint("run_id", "left_id", "right_id"),
     )
     for column in ("left_id", "right_id", "status"):
         Index(f"{names['pairs']}_{column}", pairs.c[column])
     Index(f"{names['pairs']}_score", pairs.c.similarity.desc(), pairs.c.id)
-    Index(f"{names['pairs']}_text_rank", pairs.c.text_rank.desc(),
-          pairs.c.similarity.desc(), pairs.c.id, postgresql_where=pairs.c.text_rank.is_not(None))
+    Index(f"{names['pairs']}_text_rank", pairs.c.text_group,
+          pairs.c.text_score.desc(), pairs.c.text_rank.desc(), pairs.c.id,
+          postgresql_where=pairs.c.text_group.is_not(None))
     decisions = Table(
         names["decisions"], metadata,
         Column("id", String(36), primary_key=True, default=lambda: str(uuid4())),
@@ -65,6 +74,16 @@ def models_for_run(run_id):
         Column("note", Text, nullable=False, default=""),
         Column("created_at", DateTime(timezone=True), nullable=False, default=now),
     )
+    terms = Table(
+        names["terms"], metadata,
+        Column("term", String(65), primary_key=True),
+        Column("variant", String(25), nullable=False),
+        Column("paragraph_id", String(36), primary_key=True),
+        Column("document_id", String(36), nullable=False),
+    )
+    Index(f"{names['terms']}_doc", terms.c.term, terms.c.document_id, terms.c.paragraph_id)
+    Index(f"{names['terms']}_val", terms.c.term, terms.c.variant, terms.c.paragraph_id)
+    Index(f"{names['terms']}_exact", terms.c.paragraph_id, postgresql_where=exact_terms(terms))
     classes = {}
     for name, table in (("Pair", pairs), ("ParagraphSnapshot", paragraphs), ("Decision", decisions)):
         model = type(name, (), {})
@@ -80,7 +99,7 @@ def models_for_run(run_id):
             source_id=config["source_id"], workspace_id=data["workspace_id"],
             knowledge_id=data["knowledge_id"], document_id=data["document_id"],
         ).on_conflict_do_nothing())
-    return SimpleNamespace(**classes, metadata=metadata, names=names)
+    return SimpleNamespace(**classes, metadata=metadata, names=names, terms=terms)
 
 
 def create_storage(connection, run_id):
@@ -103,7 +122,7 @@ def result_models(session, run_id, *, exclusive=False):
     if storage.schema_version != 1:
         raise RuntimeError("不支持的扫描结果结构版本")
     expected = table_names(run_id)
-    if any(getattr(storage, f"{key}_table") != value for key, value in expected.items()):
+    if any(getattr(storage, f"{key}_table") != value for key, value in expected.items() if key != "terms"):
         raise RuntimeError("扫描结果表登记不一致")
     return models_for_run(run_id)
 

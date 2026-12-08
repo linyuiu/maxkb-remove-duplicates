@@ -65,3 +65,60 @@ def test_large_unbroken_clause_aligns_only_the_changed_number():
     assert result["kind"] == "difference"
     assert result["differences"][0]["left_change"] == "7"
     assert result["differences"][0]["right_change"] == "30"
+
+
+def test_conflicts_use_local_statement_even_with_unrelated_paragraph_content():
+    from app.text_refinement import classify
+
+    lhs = "请登录控制台查看日常报表。" * 20 + "标准版最多支持10人。"
+    rhs = "工单由现场服务人员处理并转交其他部门。" * 20 + "标准版最多支持20人。"
+    result, group, _ = classify((lhs, ""), (rhs, ""))
+    assert group == "conflict"
+    assert result["left_coverage"] < 0.20
+    evidence = result["conflicts"][0]
+    assert (evidence["left_change"], evidence["right_change"]) == ("10人", "20人")
+
+
+@pytest.mark.parametrize("lhs,rhs,left_title,right_title", [
+    ("标准版最多支持10人。", "专业版最多支持20人。", "", ""),
+    ("支持导出。", "不支持导出。", "v1导出", "v2导出"),
+    ("## 试用用户\n支持导出。", "## 付费用户\n不支持导出。", "", ""),
+    ("## 云端部署\n支持导出。", "## 本地部署\n不支持导出。", "", ""),
+    ("保存期限为七天。", "保存期限为7日。", "", ""),
+    ("文件保留60分钟。", "文件保留1小时。", "", ""),
+    ("最多支持10人。最多支持20人。", "最多支持10人。", "", ""),
+])
+def test_conflicts_do_not_treat_scope_or_equivalent_values_as_disagreements(lhs, rhs, left_title, right_title):
+    from app.text_facts import find_conflicts
+
+    assert find_conflicts(lhs, rhs, left_title, right_title) == []
+
+
+def test_text_search_can_retrieve_polarity_variants_without_shared_trigrams():
+    from app.text_candidates import search_keys
+
+    lhs = search_keys("可退款。")
+    rhs = search_keys("不可退款。")
+    assert any(key.startswith("f") for key in set(lhs) & set(rhs))
+
+
+def test_model_evidence_requires_verbatim_quotes(monkeypatch):
+    import json
+
+    import httpx
+    from app import text_semantic_review
+
+    result = {"relation": "conflict", "left_quote": "可以预览", "right_quote": "仅提供下载"}
+
+    def answer(request):
+        assert json.loads(request.content)["stream"] is False
+        return httpx.Response(200, json={"response": json.dumps(result)})
+
+    make_client = httpx.Client
+    monkeypatch.setattr(text_semantic_review.httpx, "Client",
+                        lambda **_: make_client(transport=httpx.MockTransport(answer)))
+    model = ("http://localhost:11434/api/generate", "local-model")
+    left, right = ("可以预览当前文件。", ""), ("仅提供下载功能。", "")
+    assert text_semantic_review.review(model, left, right, [])[0]["source"] == "model"
+    result["left_quote"] = "原文没有这句"
+    assert text_semantic_review.review(model, left, right, []) == []

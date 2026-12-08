@@ -131,7 +131,7 @@ def claim():
                 return None
             run = Run(
                 task_id=previous.task_id,
-                config={**previous.config, "retry_of": previous.id},
+                config={**previous.config, "retry_of": previous.id, "chunk_first": True},
             )
             s.add(run)
             s.flush()
@@ -341,6 +341,7 @@ def compare_snapshot(run_id, token, store, control=None):
                         completed = compare(
                             store, threshold=config["threshold"],
                             min_coverage=config.get("min_coverage"),
+                            include_local_conflicts=config.get("chunk_first") is True,
                             exclude_same_document=config["exclude_same_document"],
                             block_size=block_size, threads=settings.threads,
                             consume=pipeline.submit, checkpoint=pipeline.checkpoint,

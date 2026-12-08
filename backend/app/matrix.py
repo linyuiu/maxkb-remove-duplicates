@@ -282,21 +282,69 @@ def matching_size(roots, neighbors, check):
     return len(matched_left)
 
 
-def covered_pairs(db, min_coverage, check):
+LOCAL_CONFLICT_LIMIT = 12
+LOCAL_CONFLICT_BATCH = 200
+
+
+def coverage_match(db, short_key, long_key, score, matched, short_count, long_count):
+    short_id, long_id = db.execute(
+        "SELECT a.source_id,b.source_id FROM groups a,groups b WHERE a.id=? AND b.id=?", (short_key, long_key)
+    ).fetchone()
+    # Ties follow the same canonical embedding-ID order as the matrix path.
+    reverse = short_id > long_id
+    score_order = "b.embedding_id,a.embedding_id" if reverse else "a.embedding_id,b.embedding_id"
+    short_e, long_e = db.execute(f"""
+        SELECT a.embedding_id,b.embedding_id FROM coverage_edges e
+        JOIN chunks a ON a.ordinal=e.short_chunk JOIN chunks b ON b.ordinal=e.long_chunk
+        WHERE e.short_key=? AND e.long_key=? AND e.score=?
+        ORDER BY {score_order} LIMIT 1
+    """, (short_key, long_key, score)).fetchone()
+    if reverse:
+        short_id, long_id = long_id, short_id
+        short_e, long_e = long_e, short_e
+        short_count, long_count = long_count, short_count
+    return dict(left_id=short_id, right_id=long_id, similarity=score,
+                left_embedding_id=short_e, right_embedding_id=long_e,
+                matched_chunks=matched, left_chunks=short_count, right_chunks=long_count)
+
+
+def keep_local_neighbors(db, pending):
+    if not pending:
+        return
+    db.executemany("INSERT INTO local_neighbors VALUES (?,?,?,?)", pending)
+    anchors = sorted({row[0] for row in pending})
+    placeholders = ",".join("?" for _ in anchors)
+    db.execute(f"""
+        DELETE FROM local_neighbors WHERE (anchor,peer) IN (
+            SELECT anchor,peer FROM (
+                SELECT anchor,peer,row_number() OVER (
+                    PARTITION BY anchor ORDER BY score DESC,matched DESC,peer
+                ) AS n FROM local_neighbors WHERE anchor IN ({placeholders})
+            ) ranked WHERE n>?
+        )
+    """, (*anchors, LOCAL_CONFLICT_LIMIT))
+    pending.clear()
+
+
+def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
+    if include_local_conflicts:
+        db.execute("""
+            CREATE TEMP TABLE local_neighbors (
+                anchor INTEGER,peer INTEGER,score REAL,matched INTEGER,
+                PRIMARY KEY (anchor,peer)
+            ) WITHOUT ROWID
+        """)
+    pending = []
     pairs = db.execute("""
-        SELECT short_key,long_key,max(score)
-        FROM coverage_edges GROUP BY short_key,long_key
+        SELECT e.short_key,e.long_key,max(e.score),a.chunks,b.chunks
+        FROM coverage_edges e
+        JOIN paragraph_counts a ON a.paragraph_key=e.short_key
+        JOIN paragraph_counts b ON b.paragraph_key=e.long_key
+        GROUP BY e.short_key,e.long_key
     """)
-    for short_key, long_key, score in pairs:
+    for short_key, long_key, score, short_count, long_count in pairs:
         check()
         key = (short_key, long_key)
-        short_id, long_id, short_count, long_count = db.execute("""
-            SELECT p.source_id,q.source_id,a.chunks,b.chunks
-            FROM paragraph_counts a JOIN groups p ON p.id=a.paragraph_key
-            JOIN paragraph_counts b ON b.paragraph_key=?
-            JOIN groups q ON q.id=b.paragraph_key
-            WHERE a.paragraph_key=?
-        """, (long_key, short_key)).fetchone()
         roots = db.execute("""
             SELECT DISTINCT short_chunk FROM coverage_edges WHERE short_key=? AND long_key=?
         """, key)
@@ -307,32 +355,35 @@ def covered_pairs(db, min_coverage, check):
             """, (*key, chunk)))
 
         matched = matching_size((row[0] for row in roots), neighbors, check)
-        if short_count <= 4:
-            required = math.floor(short_count * min_coverage + 0.5)
-            if matched < required:
-                continue
-        elif matched / short_count < min_coverage:
-            continue
-        # Ties follow the same canonical embedding-ID order as the matrix path.
-        reverse = short_id > long_id
-        score_order = "b.embedding_id,a.embedding_id" if reverse else "a.embedding_id,b.embedding_id"
-        short_e, long_e = db.execute(f"""
-            SELECT a.embedding_id,b.embedding_id FROM coverage_edges e
-            JOIN chunks a ON a.ordinal=e.short_chunk JOIN chunks b ON b.ordinal=e.long_chunk
-            WHERE e.short_key=? AND e.long_key=? AND e.score=?
-            ORDER BY {score_order} LIMIT 1
-        """, (*key, score)).fetchone()
-        if reverse:
-            short_id, long_id = long_id, short_id
-            short_e, long_e = long_e, short_e
-            short_count, long_count = long_count, short_count
-        yield dict(left_id=short_id, right_id=long_id, similarity=score,
-                   left_embedding_id=short_e, right_embedding_id=long_e,
-                   matched_chunks=matched, left_chunks=short_count, right_chunks=long_count)
+        qualifies = (matched >= math.floor(short_count * min_coverage + 0.5) if short_count <= 4
+                     else matched / short_count >= min_coverage)
+        if qualifies:
+            yield coverage_match(db, short_key, long_key, score, matched, short_count, long_count)
+        elif include_local_conflicts:
+            pending.extend(((short_key, long_key, score, matched), (long_key, short_key, score, matched)))
+            if len(pending) >= LOCAL_CONFLICT_BATCH:
+                keep_local_neighbors(db, pending)
+    if include_local_conflicts:
+        keep_local_neighbors(db, pending)
+        neighbors = db.execute("""
+            SELECT n.anchor,n.peer,n.score,n.matched,a.chunks,b.chunks
+            FROM local_neighbors n
+            JOIN paragraph_counts a ON a.paragraph_key=n.anchor
+            JOIN paragraph_counts b ON b.paragraph_key=n.peer
+            WHERE n.anchor<n.peer OR NOT EXISTS (
+                SELECT 1 FROM local_neighbors r WHERE r.anchor=n.peer AND r.peer=n.anchor
+            )
+        """)
+        for anchor, peer, score, matched, a_count, b_count in neighbors:
+            check()
+            if (a_count, anchor) > (b_count, peer):
+                anchor, peer, a_count, b_count = peer, anchor, b_count, a_count
+            yield coverage_match(db, anchor, peer, score, matched, a_count, b_count) | {"conflict_only": True}
+        db.execute("DROP TABLE local_neighbors")
 
 
 def compare(store, *, threshold, exclude_same_document, block_size, threads,
-            consume, checkpoint, min_coverage=None):
+            consume, checkpoint, min_coverage=None, include_local_conflicts=False):
     """Visit each unordered chunk pair once, streaming at most 500 unique pairs.
 
     checkpoint(completed_comparisons, completed_chunks) is also the cancellation
@@ -419,7 +470,8 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
     if min_coverage is not None:
         with measure("coverage", "计算一对一匹配覆盖率"):
             batch = []
-            for match in covered_pairs(store.db, min_coverage, lambda: checkpoint(completed, store.count)):
+            for match in covered_pairs(store.db, min_coverage, lambda: checkpoint(completed, store.count),
+                                       include_local_conflicts=include_local_conflicts):
                 batch.append(match)
                 if len(batch) >= RESULT_BATCH:
                     consume(batch)

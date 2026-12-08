@@ -191,6 +191,9 @@ def finish(operation_id, user_id, state, actual, error, connection):
             )
             status = "source_changed" if op.kind == "update_paragraph" else "resolved"
             note = "内容已变化，需重新扫描" if status == "source_changed" else "源系统操作回读确认成功"
+            s.execute(update(ScanParagraphRef).where(
+                ScanParagraphRef.run_id == run_id, *identity,
+            ).values(review_status=status))
             changed = update(Pair.__table__).where(
                 Pair.left_id.in_(ids) | Pair.right_id.in_(ids)
             ).values(status=status).returning(Pair.id).cte("changed_pairs")

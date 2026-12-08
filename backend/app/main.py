@@ -48,7 +48,7 @@ from .maxkb_api import (
 from .source_operations import execute_operation
 from .result_storage import result_models, get_pair
 from .text_comparison import BODY_EDGE_WHITESPACE
-from .text_refinement import queue as queue_text_refinement, progress as text_refinement_progress
+from .text_refinement import VERSION as TEXT_DETECTION_VERSION, queue as queue_text_refinement, progress as text_refinement_progress
 
 
 @asynccontextmanager
@@ -418,6 +418,7 @@ class TaskBody(BaseModel):
     threshold: float = Field(default=0.9, ge=0, le=1, allow_inf_nan=False)
     min_coverage: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
     exclude_same_document: bool = False
+    text_search: bool = False
     include_inactive_documents: bool = True
     batch_size: int = Field(default=1024, ge=1, le=4096)
     cron: str | None = None
@@ -595,7 +596,7 @@ def estimate_task(task_id: str, body: EstimateRequest, user=Depends(auth)):
                 "cancelled",
             ]:
                 raise HTTPException(409, "此运行不能重新扫描")
-            previous_config = {"include_inactive_documents": True, "min_coverage": None, **previous.config}
+            previous_config = {"include_inactive_documents": True, "min_coverage": None, "text_search": False, **previous.config}
             config = {key: previous_config[key] for key in config}
             config["retry_of"] = previous.id
         source = get(s, DataSource, config["source_id"])
@@ -797,13 +798,17 @@ def refine_run_text(run_id: str, user=Depends(auth)):
         result_models(s, run_id)
         if run.state != "succeeded":
             raise HTTPException(409, "扫描完成后可进行原文精排")
+        if run.config.get("chunk_first") is not True:
+            raise HTTPException(409, "历史扫描结果已保留，请新建扫描使用正文检测")
         queue_text_refinement(s, run_id)
     return {"ok": True}
 
 
 @app.get("/api/runs/{run_id}/text-refinement")
 def get_run_text_refinement(run_id: str, s=Depends(db), user=Depends(auth)):
-    return text_refinement_progress(s.get(ScanTextRefinement, run_id))
+    run = get(s, Run, run_id)
+    return text_refinement_progress(s.get(ScanTextRefinement, run_id),
+                                    allow_updates=run.config.get("chunk_first") is True)
 
 
 def pair_has_full_body_match(Pair, ParagraphSnapshot):
@@ -847,6 +852,7 @@ def pairs(
     min_score: float = 0,
     hide_single_chunk: bool = False,
     hide_text_local: bool = False,
+    text_view: str = "",
     s=Depends(db),
     user=Depends(auth),
 ):
@@ -855,14 +861,26 @@ def pairs(
     Pair, ParagraphSnapshot = models.Pair, models.ParagraphSnapshot
     refinement = s.get(ScanTextRefinement, run_id)
     refined = refinement is not None and refinement.state == "succeeded"
-    q = select(Pair).where(Pair.run_id == run_id, Pair.similarity >= min_score)
-    if refined:
-        q = q.where(Pair.text_rank > 0 if hide_text_local else Pair.text_rank.is_not(None))
-    elif hide_single_chunk:
-        q = q.where(or_(
-            Pair.matched_chunks.is_distinct_from(1),
-            pair_has_full_body_match(Pair, ParagraphSnapshot),
-        ))
+    text_ready = refined and refinement.version == TEXT_DETECTION_VERSION
+    q = select(Pair).where(Pair.run_id == run_id)
+    if min_score > 0 and (not text_ready or text_view not in {"duplicate", "conflict"}):
+        q = q.where(Pair.similarity >= min_score)
+    if text_ready:
+        if text_view in {"duplicate", "conflict"}:
+            q = q.where(Pair.text_group == text_view)
+        else:
+            q = q.where(Pair.text_group.is_not(None))
+            if hide_text_local:
+                q = q.where(Pair.text_rank > 0)
+    else:
+        q = q.where(Pair.similarity.is_not(None), Pair.conflict_only.is_(False))
+        if refined:
+            q = q.where(Pair.text_rank > 0 if hide_text_local else Pair.text_rank.is_not(None))
+        elif hide_single_chunk:
+            q = q.where(or_(
+                Pair.matched_chunks.is_distinct_from(1),
+                pair_has_full_body_match(Pair, ParagraphSnapshot),
+            ))
     if status:
         q = q.where(Pair.status == status)
     if knowledge_id or document:
@@ -881,9 +899,11 @@ def pairs(
             )
         q = q.where(Pair.left_id.in_(ids) | Pair.right_id.in_(ids))
     total = s.scalar(select(func.count()).select_from(q.subquery()))
-    score_order = (Pair.similarity.desc(), Pair.id)
-    if refined:
-        score_order = (Pair.text_rank.desc(), *score_order)
+    score_order = (Pair.similarity.desc().nulls_last(), Pair.id)
+    if text_ready and text_view in {"duplicate", "conflict"}:
+        score_order = (Pair.text_score.desc(), Pair.text_rank.desc(), Pair.id)
+    elif refined:
+        score_order = (Pair.text_rank.desc(), Pair.text_score.desc().nulls_last(), *score_order)
     rows = s.scalars(
         q.order_by(*score_order)
         .offset(max(0, page - 1) * 20)
@@ -912,7 +932,8 @@ def pairs(
             ),
         })
     return {"run": serialize(run), "total": total, "items": items,
-            "text_refinement": text_refinement_progress(refinement)}
+            "text_refinement": text_refinement_progress(refinement,
+                                                       allow_updates=run.config.get("chunk_first") is True)}
 
 
 class ReviewBody(BaseModel):

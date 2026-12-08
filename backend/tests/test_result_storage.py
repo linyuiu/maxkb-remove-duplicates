@@ -56,7 +56,7 @@ def test_drop_run_keeps_other_scan_and_operation_text(connection, monkeypatch):
     for name in deleted.names.values():
         assert not inspect(connection).has_table(name)
         assert not any(sql.startswith("DELETE FROM " + name) for sql in statements)
-    assert sum(sql.lstrip().startswith("DROP TABLE") for sql in statements) == 3
+    assert sum(sql.lstrip().startswith("DROP TABLE") for sql in statements) == len(deleted.names)
     with Session(connection) as s:
         assert s.get(Run, "first") is None
         assert s.get(ScanResultStorage, "first") is None
@@ -179,3 +179,149 @@ def test_large_result_deletion_drops_tables_without_row_deletes(connection, monk
     assert not inspect(connection).has_table(table)
     assert not any(sql.lstrip().startswith("DELETE FROM " + table) for sql in statements)
     print(f"100001 similarity pairs removed by DROP TABLE in {elapsed:.3f}s (disposable database)")
+
+
+@pytest.mark.parametrize("fuzzy", [False, True])
+def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(connection, monkeypatch, fuzzy):
+    from threading import Event
+
+    from app import text_refinement
+    from app.models import ScanTextRefinement
+
+    seed(connection)
+    models = models_for_run("first")
+    monkeypatch.setattr(text_refinement, "transaction", lambda: atomic(connection))
+    monkeypatch.setattr(text_refinement, "DISCOVERY_BATCH_SIZE", 2)
+    templates = {
+        "a": ("a", "操作结果会通知部门主管。" * 20 + "标准版最多支持10人。"),
+        "b": ("b", "任务负责人须提交月度计划。" * 20 + "标准版最多支持20人。"),
+        "c": ("a", "企业版每月生成一份服务记录，请通过控制台查看。"),
+        "d": ("b", "企业版每月生成一份服务记录，请通过控制台查看。"),
+        "e": ("a", "企业版每月生成一份服务记录，请通过控制台查看。"),
+        "f": ("c", "企业版每月生成一份服务记录，请通过控制台查看。补充。" * 4),
+    }
+    with Session(connection) as s, s.begin():
+        s.get(Run, "first").config = {"source_id": "source", "exclude_same_document": True, "text_search": fuzzy,
+                                           "chunk_first": True}
+        for pid, (doc, body) in templates.items():
+            s.add(models.ParagraphSnapshot(paragraph_id=pid, data={
+                "document_id": doc, "workspace_id": "default", "knowledge_id": "k", "content": body,
+            }))
+        s.add(models.Pair(left_id="c", right_id="f", similarity=0.99, status="ignored"))
+        s.add(ScanTextRefinement(run_id="first", version=1, state="succeeded",
+                                 processed=10, cursor_left="stale", cursor_right="stale"))
+        if not fuzzy:
+            s.add_all([
+                models.Pair(left_id="a", right_id="b", similarity=0.95, conflict_only=True),
+                models.Pair(left_id="c", right_id="d", similarity=0.97, conflict_only=True, status="ignored"),
+                models.Pair(left_id="a", right_id="d", similarity=0.95, conflict_only=True),
+            ])
+    with Session(connection) as s, s.begin():
+        text_refinement.queue(s, "first")
+        assert s.get(ScanTextRefinement, "first").processed == 0
+        assert all(not pair["conflict_only"] for pair in main.pairs("first", s=s)["items"])
+    for _ in range(30):
+        # New cache per batch verifies the durable cursors do not depend on memory.
+        assert text_refinement.process_next(text_refinement.BodyCache(), Event())
+        with Session(connection) as s:
+            job = s.get(ScanTextRefinement, "first")
+            assert job.state != "failed", job.error
+            if job.state == "succeeded":
+                break
+    else:
+        pytest.fail("正文检测没有结束")
+    with Session(connection) as s:
+        conflicts = main.pairs("first", s=s, text_view="conflict", hide_single_chunk=True, min_score=0.99)["items"]
+        assert [(p["left_id"], p["right_id"], p["similarity"]) for p in conflicts] == [("a", "b", None if fuzzy else 0.95)]
+        assert conflicts[0]["text_comparison"]["conflicts"][0]["left_change"] == "10人"
+        duplicates = main.pairs("first", s=s, text_view="duplicate")["items"]
+        positions = {(p["left_id"], p["right_id"]): i for i, p in enumerate(duplicates)}
+        assert ("c", "e") not in positions
+        assert positions["c", "d"] < positions["c", "f"]
+        assert duplicates[positions["c", "f"]]["status"] == "ignored"
+        if not fuzzy:
+            assert duplicates[positions["c", "d"]]["status"] == "ignored"
+            assert ("a", "d") not in {(p["left_id"], p["right_id"]) for p in main.pairs("first", s=s)["items"]}
+            assert s.scalar(select(models.Pair.text_group).where(
+                models.Pair.left_id == "a", models.Pair.right_id == "d",
+            )) is None
+        assert s.scalar(select(models.terms.c.term).limit(1)) is None
+
+
+def test_existing_result_tables_upgrade_without_losing_pairs(connection):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    seed(connection)
+    migration = import_module("migrations.versions.0014_text_detection")
+    local_migration = import_module("migrations.versions.0015_local_chunk_conflicts")
+    models = models_for_run("first")
+    with connection.begin(), Operations.context(MigrationContext.configure(connection)):
+        local_migration.downgrade()
+        migration.downgrade()
+        connection.execute(text("INSERT INTO scan_text_refinements(run_id,state) VALUES ('first','succeeded')"))
+        migration.upgrade()
+        local_migration.upgrade()
+        assert connection.execute(text(
+            "SELECT version,phase FROM scan_text_refinements WHERE run_id='first'"
+        )).one() == (1, "index")
+        pair = models.Pair.__table__.c
+        assert connection.execute(select(pair.similarity, pair.conflict_only)).one() == (1, False)
+        assert connection.scalar(select(Task.text_search)) is False
+        assert any(i["name"].endswith("_exact") for i in inspect(connection).get_indexes(models.terms.name))
+
+
+def test_common_clause_retrieval_prioritizes_opposing_values(connection):
+    from app.text_candidates import lexical_candidates, search_keys
+
+    seed(connection)
+    terms = models_for_run("first").terms
+    same = search_keys("标准版最多支持10人。")
+    different = search_keys("标准版最多支持20人。")
+    ids_and_keys = [(f"same-{i:02d}", same) for i in range(80)] + [("z-conflict", different)]
+    with connection.begin():
+        connection.execute(terms.insert(), [
+            {"term": key, "variant": variant, "paragraph_id": pid, "document_id": pid}
+            for pid, keys in ids_and_keys for key, variant in keys.items()
+        ])
+    keys = {key: variant for key, variant in same.items() if not key.startswith("e")}
+    with Session(connection) as session:
+        assert lexical_candidates(session, terms, keys, "same-00", "same-00", True)[0] == "z-conflict"
+
+
+def test_historical_results_are_served_without_requeuing_or_advancing_jobs(connection, monkeypatch):
+    from threading import Event
+
+    from fastapi import HTTPException
+    from app import jobs, text_refinement
+    from app.models import ScanTextRefinement
+
+    seed(connection)
+    monkeypatch.setattr(text_refinement, "transaction", lambda: atomic(connection))
+    monkeypatch.setattr(main, "transaction", lambda: atomic(connection))
+    with Session(connection) as s, s.begin():
+        job = ScanTextRefinement(run_id="first", version=1, state="running", processed=3)
+        s.add(job)
+        s.add(ScanTextRefinement(run_id="second", version=2, state="succeeded", processed=1))
+        completed = s.get(models_for_run("second").Pair, "second:pair")
+        completed.text_group, completed.text_rank, completed.text_score = "duplicate", 4, 1
+        completed.text_comparison = {"kind": "exact", "left_coverage": 1, "right_coverage": 1}
+        completed.status = "ignored"
+        s.flush()
+        assert main.pairs("first", s=s)["total"] == 1
+        assert main.get_run_text_refinement("first", s=s) is None
+    assert not text_refinement.process_next(text_refinement.BodyCache(), Event())
+    with pytest.raises(HTTPException, match="历史扫描结果已保留"):
+        main.refine_run_text("first")
+    with Session(connection) as s, s.begin():
+        job = s.get(ScanTextRefinement, "first")
+        assert (job.state, job.processed) == ("running", 3)
+        result = main.pairs("first", s=s)["items"][0]
+        assert result["similarity"] == 1 and result["text_comparison"] is None
+        saved = main.pairs("second", s=s, text_view="duplicate")["items"][0]
+        assert saved["text_comparison"]["kind"] == "exact" and saved["status"] == "ignored"
+        new_run = jobs.enqueue(s, s.get(Task, "task"))
+        assert new_run.config["chunk_first"] is True
+        assert "chunk_first" not in s.get(Run, "first").config

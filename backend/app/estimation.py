@@ -58,7 +58,7 @@ def task_config(task):
 def scan_config(task):
     values = task_config(task)
     values.pop("name")
-    return values | {"comparison_engine": ENGINE}
+    return values | {"comparison_engine": ENGINE, "text_search": bool(task.text_search)}
 
 
 def number(value):

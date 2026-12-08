@@ -111,14 +111,24 @@ const defaultPairFilter = {
   min_score: 0,
   hide_single_chunk: true,
   hide_text_local: true,
+  text_view: "duplicate",
 };
 const filter = ref({ ...defaultPairFilter });
 const textRefinement = computed(() => selectedRun.value?.text_refinement);
+const textReady = computed(() => textRefinement.value?.state === "succeeded" && textRefinement.value?.version >= 2);
+const textProgress = computed(() => {
+  const job = textRefinement.value;
+  const supplement = selectedRun.value?.config?.text_search ? "模糊正文" : "相同正文";
+  if (job?.phase === "index") return `建立${supplement}索引 · 已处理 ${job.paragraphs_processed} 段`;
+  if (job?.phase === "discover") return `补查${supplement} · 已检查 ${job.paragraphs_processed} 段`;
+  return `原文精排 ${job?.processed ?? 0} / ${selectedRun.value?.pair_count ?? 0} 对`;
+});
 const textReviewLabels: Record<string, string> = {
   exact: "正文一致",
   contains: "正文包含",
   near: "原文高度重合 · 待核对",
   difference: "关键文字差异 · 待核对",
+  conflict: "可能冲突",
   review: "待人工核对",
   local: "原文重合较低",
 };
@@ -428,6 +438,7 @@ async function openTask(row?: Row) {
           ...row,
           knowledge_ids: [...row.knowledge_ids],
           min_coverage: row.min_coverage ?? 0.8,
+          text_search: row.text_search ?? false,
           include_inactive_documents: row.include_inactive_documents ?? true,
         }
       : {
@@ -436,6 +447,7 @@ async function openTask(row?: Row) {
           knowledge_ids: [],
           threshold: 0.9,
           min_coverage: 0.8,
+          text_search: false,
           exclude_same_document: false,
           include_inactive_documents: true,
           batch_size: 1024,
@@ -585,12 +597,14 @@ function pairQueryParams(filters: typeof defaultPairFilter, pageNumber: number) 
     page: String(pageNumber),
   });
 }
+let pairRequest = 0;
 async function loadPairs() {
   if (!selectedRun.value) return;
+  const request = ++pairRequest;
   const params = pairQueryParams(filter.value, page.value);
   const runId = selectedRun.value.id;
   const data = await api("/runs/" + runId + "/pairs?" + params);
-  if (selectedRun.value?.id !== runId) return;
+  if (selectedRun.value?.id !== runId || request !== pairRequest) return;
   selectedRun.value = { ...data.run, text_refinement: data.text_refinement };
   results.value = data.items;
   total.value = data.total;
@@ -626,6 +640,12 @@ async function openRun(row: Row, initialPairs?: Row) {
     }
   });
 }
+async function selectTextView(view: string) {
+  filter.value.text_view = view;
+  filter.value.min_score = 0;
+  page.value = 1;
+  await action(loadPairs);
+}
 function textRefinementActive(state?: string) {
   return state === "queued" || state === "running";
 }
@@ -654,7 +674,7 @@ function formatTextCoverage(value: number) {
 }
 function formatPairSimilarity(pair: Row) {
   const similarity = pair.similarity;
-  if (similarity === 1 && pair.left.content !== pair.right.content) {
+  if (similarity === 1 && (pair.text_comparison ? pair.text_comparison.kind !== "exact" : pair.left.content !== pair.right.content)) {
     return "满分（正文不同）";
   }
   const percent = (similarity * 100).toFixed(2);
@@ -1266,8 +1286,8 @@ onUnmounted(() => {
                   ></el-table-column
                 ><el-table-column
                   prop="pair_count"
-                  label="段落对"
-                  width="90"
+                  label="向量候选对"
+                  width="115"
                 /><el-table-column label="操作" min-width="240"
                   ><template #default="{ row }"
                     ><el-button text type="primary" @click="openRun(row)"
@@ -1337,11 +1357,11 @@ onUnmounted(() => {
                 <el-button @click="openTiming(selectedRun)">耗时分析</el-button>
                 <el-button @click="action(loadPairs)">刷新结果</el-button>
                 <el-button
-                  v-if="selectedRun.state === 'succeeded' && (!textRefinement || textRefinement.state === 'failed')"
+                  v-if="selectedRun.config.chunk_first && selectedRun.state === 'succeeded' && (!textRefinement || textRefinement.state === 'failed' || (textRefinement.state === 'succeeded' && !textReady))"
                   type="primary"
                   :loading="busy"
                   @click="startTextRefinement"
-                  >{{ textRefinement?.state === "failed" ? "重试原文精排" : "原文精排" }}</el-button
+                  >{{ textRefinement?.state === "failed" ? "重试正文检测" : "检测重复与冲突" }}</el-button
                 >
               </div>
             </div>
@@ -1357,9 +1377,15 @@ onUnmounted(() => {
             <el-alert v-if="textRefinement?.error" :title="textRefinement.error" type="error" :closable="false" />
             <el-alert
               v-else-if="textRefinementActive(textRefinement?.state)"
-              :title="`原文精排 ${textRefinement.processed} / ${selectedRun.pair_count} 对`"
+              :title="textProgress"
               type="info"
               :closable="false" />
+            <el-alert v-if="textReady && textRefinement.model_failures" title="部分模型复核未完成，仍可查看规则检测结果" type="warning" :closable="false" />
+            <el-tabs v-if="textReady" :model-value="filter.text_view" @update:model-value="selectTextView">
+              <el-tab-pane label="重复正文" name="duplicate" />
+              <el-tab-pane label="可能冲突" name="conflict" />
+              <el-tab-pane label="全部候选" name="all" />
+            </el-tabs>
             <div class="filters">
               <el-select
                 v-model="filter.status"
@@ -1402,6 +1428,7 @@ onUnmounted(() => {
                   >
                 </el-option> </el-select
               ><el-input-number
+                v-if="!textReady || filter.text_view === 'all'"
                 v-model="filter.min_score"
                 aria-label="最低相似度"
                 title="最低相似度"
@@ -1410,10 +1437,10 @@ onUnmounted(() => {
                 :step="0.01"
                 :precision="2"
               /><el-checkbox
-                v-if="textRefinement?.state === 'succeeded'"
+                v-if="textRefinement?.state === 'succeeded' && (!textReady || filter.text_view === 'all')"
                 v-model="filter.hide_text_local">隐藏原文重合较低的结果</el-checkbox
               ><el-checkbox
-                v-else
+                v-else-if="textRefinement?.state !== 'succeeded'"
                 v-model="filter.hide_single_chunk"
                 title="仅命中 1 对时，保留正文一致或一侧完整包含另一侧的结果"
                 >隐藏单 chunk 疑似误报</el-checkbox
@@ -1427,9 +1454,9 @@ onUnmounted(() => {
               >
             </div>
             <div class="result-count">
-              共 {{ total }} 对相似段落
+              共 {{ total }} 对{{ textReady && filter.text_view === "conflict" ? "可能冲突的段落" : "段落" }}
               <span v-if="textRefinement?.state === 'succeeded'" class="muted"
-                >· 已精排 {{ textRefinement.processed }} 对候选</span
+                >· 已复核 {{ textRefinement.processed }} 对向量候选</span
               >
               <span class="muted"
                 >· 相似度阈值 {{ selectedRun.config.threshold }}</span
@@ -1443,12 +1470,14 @@ onUnmounted(() => {
               :description="textRefinement?.state === 'succeeded' ? '当前筛选下没有原文结果' : '当前范围没有相似段落对'" />
             <article v-for="pair in results" :key="pair.id" class="pair">
               <div class="pair-heading">
-                <div>
+                <div v-if="pair.similarity != null">
                   <span class="muted">最高 chunk 相似度</span>
+                  <el-tag v-if="pair.conflict_only" size="small" effect="plain">局部 chunk 命中</el-tag>
                   <span class="score" title="正文 chunk 两两比较所得的最高余弦相似度"
                     >{{ formatPairSimilarity(pair) }}</span
                   >
                 </div>
+                <div v-else class="muted">由原文检索发现</div>
                 <div>
                   <el-tag>{{ stateLabels[pair.status] }}</el-tag
                   ><el-button
@@ -1498,7 +1527,15 @@ onUnmounted(() => {
                   <p>{{ pair.containing_side === "left" ? "左" : "右" }}侧正文从第 {{ pair.text_comparison.location[0] + 1 }} 个字符起包含另一侧。核对前后文后，建议保留包含方。</p>
                   <pre class="text-match-preview" dir="auto">{{ pair.text_comparison.before }}<mark>{{ pair.text_comparison.match }}</mark>{{ pair.text_comparison.after }}</pre>
                 </div>
-                <ul v-if="pair.text_comparison.differences?.length" class="text-differences">
+                <ul v-if="pair.text_comparison.conflicts?.length" class="text-differences">
+                  <li v-for="(conflict, index) in pair.text_comparison.conflicts" :key="index" class="critical-difference">
+                    <div>{{ conflict.reason }}<template v-if="conflict.source !== 'model'">
+                      · <mark>{{ conflict.left_change }}</mark> / <mark>{{ conflict.right_change }}</mark>
+                    </template></div>
+                    <small class="muted">左「{{ conflict.left }}」 · 右「{{ conflict.right }}」</small>
+                  </li>
+                </ul>
+                <ul v-else-if="pair.text_comparison.differences?.length" class="text-differences">
                   <li v-for="(difference, index) in pair.text_comparison.differences" :key="index"
                     :class="{ 'critical-difference': index < pair.text_comparison.critical }">
                     <div><mark>{{ difference.left_change || "（空）" }}</mark> → <mark>{{ difference.right_change || "（空）" }}</mark></div>
@@ -1526,11 +1563,10 @@ onUnmounted(() => {
               <div class="paragraphs">
                 <section v-for="side in ['left', 'right']" :key="side">
                   <div class="crumb">
-                    {{ resultWorkspaceName(pair[side]) }} /
-                    {{ pair[side].knowledge_name }}
+                    {{ [resultWorkspaceName(pair[side]), pair[side].knowledge_name, pair[side].document_name]
+                      .filter(Boolean).join(" / ") }}
                   </div>
-                  <h3>{{ pair[side].document_name }}</h3>
-                  <h4 v-if="pair[side].title">{{ pair[side].title }}</h4>
+                  <h3 v-if="pair[side].title">{{ pair[side].title }}</h3>
                   <pre>{{ pair[side].content }}</pre>
                   <div class="paragraph-footer">
                     <small>
@@ -2029,6 +2065,10 @@ onUnmounted(() => {
           v-model="taskForm.include_inactive_documents"
           active-text="包含停用文档"
         />
+      </el-form-item>
+      <el-form-item>
+        <el-switch v-model="taskForm.text_search" active-text="补查切分错位的正文" />
+        <div class="muted small">开启后额外查找字面相近的正文，会增加扫描耗时。</div>
       </el-form-item>
       <el-divider /><el-form-item
         ><el-switch v-model="taskForm.enabled" active-text="启用定时扫描"

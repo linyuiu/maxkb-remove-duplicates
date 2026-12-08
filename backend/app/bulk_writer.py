@@ -45,14 +45,16 @@ def match_values(row):
                  row["left_embedding_id"], row["right_embedding_id"])
         if "matched_chunks" in row:
             value += (row["matched_chunks"], row["left_chunks"], row["right_chunks"])
+            if row.get("conflict_only"):
+                value += (True,)
     else:
         value = row
     left, right, score, left_embedding, right_embedding, *coverage = value
     if left > right:
         value = (right, left, score, right_embedding, left_embedding)
         if coverage:
-            matched, left_count, right_count = coverage
-            value += (matched, right_count, left_count)
+            matched, left_count, right_count, *lane = coverage
+            value += (matched, right_count, left_count, *lane)
     return value
 
 
@@ -128,15 +130,15 @@ RESULT_MERGE = """
 WITH applied AS (
  INSERT INTO {pairs} AS p
  (id,run_id,left_id,right_id,similarity,left_embedding_id,right_embedding_id,
-  matched_chunks,left_chunks,right_chunks,status)
+  matched_chunks,left_chunks,right_chunks,conflict_only,status)
  SELECT %s||':'||gen_random_uuid()::text,%s,left_id,right_id,similarity,left_embedding_id,right_embedding_id,
-        matched_chunks,left_chunks,right_chunks,'pending'
+        matched_chunks,left_chunks,right_chunks,conflict_only,'pending'
  FROM scan_result_stage WHERE true
  ORDER BY left_id COLLATE "C",right_id COLLATE "C"
  ON CONFLICT (run_id,left_id,right_id) DO UPDATE SET
  similarity=excluded.similarity,left_embedding_id=excluded.left_embedding_id,
  right_embedding_id=excluded.right_embedding_id,matched_chunks=excluded.matched_chunks,
- left_chunks=excluded.left_chunks,right_chunks=excluded.right_chunks
+ left_chunks=excluded.left_chunks,right_chunks=excluded.right_chunks,conflict_only=excluded.conflict_only
  WHERE excluded.similarity>p.similarity OR
    (excluded.similarity=p.similarity AND
     ROW(excluded.left_embedding_id COLLATE "C",excluded.right_embedding_id COLLATE "C")
@@ -208,7 +210,7 @@ class BulkWriter:
             self.conn.execute("""CREATE TEMP TABLE scan_result_stage (
                 left_id text,right_id text,similarity float8,
                 left_embedding_id text,right_embedding_id text,
-                matched_chunks int,left_chunks int,right_chunks int
+                matched_chunks int,left_chunks int,right_chunks int,conflict_only bool
             ) ON COMMIT DELETE ROWS""")
             self.conn.execute("""CREATE TEMP TABLE scan_snapshot_stage (
                 paragraph_id text,data json,chunks bigint
@@ -267,8 +269,9 @@ class BulkWriter:
     def _copy(self, kind, rows):
         if kind == "results":
             query = "COPY scan_result_stage FROM STDIN (FORMAT BINARY)"
-            types = ["text","text","float8","text","text","int4","int4","int4"]
-            values = (row if len(row) == 8 else (*row, None, None, None) for row in rows)
+            types = ["text", "text", "float8", "text", "text", "int4", "int4", "int4", "bool"]
+            values = ((*row, None, None, None, False) if len(row) == 5 else
+                      (*row, False) if len(row) == 8 else row for row in rows)
         else:
             query = "COPY scan_snapshot_stage FROM STDIN (FORMAT BINARY)"
             types = ["text","json","int8"]
@@ -363,7 +366,9 @@ class BulkWriter:
             for left,right,score,le,re,*coverage in frozen:
                 digest.update(left.encode()+b"\0"+right.encode()+b"\0"+struct.pack("!d",score)+le.encode()+b"\0"+re.encode()+b"\0")
                 if coverage:
-                    digest.update(struct.pack("!iii", *coverage))
+                    digest.update(struct.pack("!iii", *coverage[:3]))
+                    if len(coverage) > 3:
+                        digest.update(b"\x01")
         delta=self._apply("results",frozen,digest.hexdigest())
         count("result_batches")
         count("submitted_pairs",delta["rows"])
@@ -431,17 +436,19 @@ class BulkWriter:
                     comparisons_done=%s,processed=total,cursor=total
                     WHERE id=%s AND token=%s AND state='running' AND NOT cancel_requested
                     AND lease_until>clock_timestamp() AND batch_seq=%s AND snapshot_ready
-                    AND comparisons_total=%s AND total=%s AND pair_count=%s RETURNING id""",
+                    AND comparisons_total=%s AND total=%s AND pair_count=%s
+                    RETURNING config->>'chunk_first' = 'true' AS chunk_first""",
                     (completed,self.run_id,self.token,self.seq,completed,chunks,count_row["n"])).fetchone()
                 if row is None:
                     self.conn.rollback()
                     state=self.conn.execute(STATE_SQL,(self.run_id,)).fetchone()
                     check_state(state,self.token)
                     raise ValueError("运行完成校验不一致")
-                self.conn.execute(
-                    "INSERT INTO scan_text_refinements(run_id) VALUES (%s) ON CONFLICT DO NOTHING",
-                    (self.run_id,),
-                )
+                if row["chunk_first"]:
+                    self.conn.execute(
+                        "INSERT INTO scan_text_refinements(run_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                        (self.run_id,),
+                    )
                 self._commit()
                 return
             except (psycopg.OperationalError,psycopg.InterfaceError):

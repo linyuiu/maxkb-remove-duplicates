@@ -37,7 +37,7 @@ def enqueue(s, task, config=None):
         return None
     run = Run(
         task_id=task.id,
-        config=config,
+        config={**config, "chunk_first": True},
     )
     s.add(run)
     s.flush()

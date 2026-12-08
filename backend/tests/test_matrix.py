@@ -231,3 +231,24 @@ def test_one_to_one_coverage_disallows_reuse_and_finds_augmenting_paths():
                 block_size=2, threads=1, consume=rows.extend, checkpoint=lambda *_: None)
         counts = {(row["left_id"], row["right_id"]): row["matched_chunks"] for row in rows}
         assert counts == {("a", "b"): 2, ("a", "single"): 1, ("b", "single"): 1, ("c", "single"): 1}
+
+
+def test_local_conflict_candidates_keep_bounded_neighbors_for_both_sides(monkeypatch):
+    from app import matrix
+
+    monkeypatch.setattr(matrix, "LOCAL_CONFLICT_LIMIT", 1)
+    monkeypatch.setattr(matrix, "LOCAL_CONFLICT_BATCH", 2)
+    # a/b and c/d share a near-identical chunk. Every cross-group pair
+    # also qualifies on one chunk, but neither endpoint should retain it.
+    vectors = np.eye(6)
+    with VectorStore() as store:
+        for i, pid in enumerate("abcd"):
+            add(store, i * 2, [1, 0.03 * (i % 2), 0 if i < 2 else 0.3, 0, 0, 0], pid)
+            add(store, i * 2 + 1, vectors[i + 2], pid)
+        store.prepare_paragraphs()
+        rows = []
+        compare(store, threshold=0.9, min_coverage=0.8, include_local_conflicts=True,
+                exclude_same_document=False, block_size=2, threads=1,
+                consume=rows.extend, checkpoint=lambda *_: None)
+        assert {(p["left_id"], p["right_id"]) for p in rows} == {("a", "b"), ("c", "d")}
+        assert all(p["conflict_only"] and p["matched_chunks"] == 1 for p in rows)

@@ -62,6 +62,7 @@ class Task(Base):
     knowledge_ids: Mapped[list] = mapped_column(JSON)
     threshold: Mapped[float] = mapped_column(Float, default=0.9)
     min_coverage: Mapped[float] = mapped_column(Float, default=0.8, server_default="0.8")
+    text_search: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     exclude_same_document: Mapped[bool] = mapped_column(Boolean, default=False)
     include_inactive_documents: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=text("true")
@@ -137,6 +138,12 @@ class ScanTextRefinement(Base):
     run_id: Mapped[str] = mapped_column(ForeignKey("scan_runs.id", ondelete="CASCADE"), primary_key=True)
     state: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
     processed: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    version: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
+    phase: Mapped[str] = mapped_column(String(16), default="index", server_default="index")
+    paragraph_cursor: Mapped[str] = mapped_column(String(36), default="", server_default="")
+    paragraphs_processed: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    model_attempted: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    model_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     cursor_left: Mapped[str] = mapped_column(String(36), default="", server_default="")
     cursor_right: Mapped[str] = mapped_column(String(36), default="", server_default="")
     error: Mapped[str | None] = mapped_column(Text)
@@ -159,6 +166,8 @@ class ScanParagraphRef(Base):
     workspace_id: Mapped[str] = mapped_column(String(36))
     knowledge_id: Mapped[str] = mapped_column(String(36))
     document_id: Mapped[str] = mapped_column(String(36))
+    review_status: Mapped[str | None] = mapped_column(String(30))
+
     __table_args__ = (Index("scan_paragraph_identity", "source_id", "workspace_id", "knowledge_id", "document_id", "paragraph_id"),)
 
 

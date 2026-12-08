@@ -19,7 +19,7 @@ KEY_TERMS = re.compile(
     r"|不再|不得|禁止|无需|不必|不可|不能|不允许|不支持|未满|未|无|不"
     r"|仅限|仅|必须|至少|至多|除非"
 )
-RANKS = {"exact": 4, "contains": 3, "near": 2, "difference": 1, "review": 1, "local": 0}
+RANKS = {"conflict": 5, "exact": 4, "contains": 3, "near": 2, "difference": 1, "review": 1, "local": 0}
 
 
 def normalize_body(body):
