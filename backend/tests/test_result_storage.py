@@ -201,8 +201,10 @@ def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(
         "f": ("c", "企业版每月生成一份服务记录，请通过控制台查看。补充。" * 4),
     }
     with Session(connection) as s, s.begin():
-        s.get(Run, "first").config = {"source_id": "source", "exclude_same_document": True, "text_search": fuzzy,
-                                           "chunk_first": True}
+        run = s.get(Run, "first")
+        run.state, run.phase = "running", "text"
+        run.config = {"source_id": "source", "exclude_same_document": True, "text_search": fuzzy,
+                      "chunk_first": True}
         for pid, (doc, body) in templates.items():
             s.add(models.ParagraphSnapshot(paragraph_id=pid, data={
                 "document_id": doc, "workspace_id": "default", "knowledge_id": "k", "content": body,
@@ -219,7 +221,9 @@ def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(
     with Session(connection) as s, s.begin():
         text_refinement.queue(s, "first")
         assert s.get(ScanTextRefinement, "first").processed == 0
-        assert all(not pair["conflict_only"] for pair in main.pairs("first", s=s)["items"])
+        assert main.pairs("first", s=s)["items"] == []
+        progress = main.run_progress("first", s=s)
+        assert progress["phase"] == "text" and progress["state"] == "running"
     for _ in range(30):
         # New cache per batch verifies the durable cursors do not depend on memory.
         assert text_refinement.process_next(text_refinement.BodyCache(), Event())
@@ -231,6 +235,15 @@ def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(
     else:
         pytest.fail("正文检测没有结束")
     with Session(connection) as s:
+        run = s.get(Run, "first")
+        assert run.state == "succeeded" and run.phase == "done" and run.finished_at is not None
+        timing = main.run_timing("first", s=s)["text"]
+        assert timing["state"] == "succeeded" and timing["elapsed_seconds"] > 0
+        roots = {row["id"] for row in timing["stages"] if row["parent_id"] is None}
+        assert roots == {"index", "discover", "vector"}
+        assert any(row["id"] == "index/search_features" for row in timing["stages"])
+        assert not any(row["id"].startswith("discover/search_features") for row in timing["stages"])
+        assert timing["counters"]["refined_pairs"] > 0
         conflicts = main.pairs("first", s=s, text_view="conflict", hide_single_chunk=True, min_score=0.99)["items"]
         assert [(p["left_id"], p["right_id"], p["similarity"]) for p in conflicts] == [("a", "b", None if fuzzy else 0.95)]
         assert conflicts[0]["text_comparison"]["conflicts"][0]["left_change"] == "10人"
@@ -257,20 +270,23 @@ def test_existing_result_tables_upgrade_without_losing_pairs(connection):
     seed(connection)
     migration = import_module("migrations.versions.0014_text_detection")
     local_migration = import_module("migrations.versions.0015_local_chunk_conflicts")
+    timing_migration = import_module("migrations.versions.0016_text_timing")
     models = models_for_run("first")
     with connection.begin(), Operations.context(MigrationContext.configure(connection)):
+        timing_migration.downgrade()
         local_migration.downgrade()
         migration.downgrade()
         connection.execute(text("INSERT INTO scan_text_refinements(run_id,state) VALUES ('first','succeeded')"))
         migration.upgrade()
         local_migration.upgrade()
+        timing_migration.upgrade()
         assert connection.execute(text(
             "SELECT version,phase FROM scan_text_refinements WHERE run_id='first'"
         )).one() == (1, "index")
         pair = models.Pair.__table__.c
         assert connection.execute(select(pair.similarity, pair.conflict_only)).one() == (1, False)
         assert connection.scalar(select(Task.text_search)) is False
-        assert any(i["name"].endswith("_exact") for i in inspect(connection).get_indexes(models.terms.name))
+        assert any(i["name"].endswith("_anchor") for i in inspect(connection).get_indexes(models.terms.name))
 
 
 def test_common_clause_retrieval_prioritizes_opposing_values(connection):
@@ -306,8 +322,11 @@ def test_historical_results_are_served_without_requeuing_or_advancing_jobs(conne
         s.add(job)
         s.add(ScanTextRefinement(run_id="second", version=2, state="succeeded", processed=1))
         completed = s.get(models_for_run("second").Pair, "second:pair")
-        completed.text_group, completed.text_rank, completed.text_score = "duplicate", 4, 1
-        completed.text_comparison = {"kind": "exact", "left_coverage": 1, "right_coverage": 1}
+        completed.text_group, completed.text_rank, completed.text_score = "conflict", 5, 0.5
+        completed.text_comparison = {
+            "kind": "conflict",
+            "conflicts": [{"source": "model", "left": "支持导出", "right": "不支持导出"}],
+        }
         completed.status = "ignored"
         s.flush()
         assert main.pairs("first", s=s)["total"] == 1
@@ -320,8 +339,72 @@ def test_historical_results_are_served_without_requeuing_or_advancing_jobs(conne
         assert (job.state, job.processed) == ("running", 3)
         result = main.pairs("first", s=s)["items"][0]
         assert result["similarity"] == 1 and result["text_comparison"] is None
-        saved = main.pairs("second", s=s, text_view="duplicate")["items"][0]
-        assert saved["text_comparison"]["kind"] == "exact" and saved["status"] == "ignored"
+        saved = main.pairs("second", s=s, text_view="conflict")["items"][0]
+        assert saved["text_comparison"]["conflicts"][0]["source"] == "model"
+        assert saved["status"] == "ignored"
         new_run = jobs.enqueue(s, s.get(Task, "task"))
         assert new_run.config["chunk_first"] is True
         assert "chunk_first" not in s.get(Run, "first").config
+
+
+def test_text_stage_failure_retries_saved_progress_and_cancel_ends_run(connection, monkeypatch):
+    from threading import Event
+
+    from datetime import timedelta
+
+    from psycopg.rows import dict_row
+    from app import scanning, text_refinement
+    from app.bulk_writer import BulkWriter
+    from app.models import ScanTextRefinement, now
+
+    seed(connection)
+    for module in (main, scanning, text_refinement):
+        monkeypatch.setattr(module, "transaction", lambda: atomic(connection))
+    with Session(connection) as s, s.begin():
+        run = s.get(Run, "first")
+        run.state, run.phase, run.token = "running", "compare", "vector-token"
+        run.config = {**run.config, "chunk_first": True}
+        run.lease_until = now() + timedelta(minutes=1)
+        run.snapshot_ready, run.total, run.pair_count, run.comparisons_total = True, 2, 1, 1
+    writer = BulkWriter("first", "vector-token")
+    raw = connection.connection.driver_connection
+    row_factory = raw.row_factory
+    try:
+        writer.conn, writer.seq = raw, 0
+        raw.row_factory = dict_row
+        writer.finish(1, 2)
+    finally:
+        raw.row_factory = row_factory
+    with Session(connection) as s, s.begin():
+        run, job = s.get(Run, "first"), s.get(ScanTextRefinement, "first")
+        assert (run.state, run.phase, run.finished_at, run.lease_until) == ("running", "text", None, None)
+        assert job.state == "queued"
+        job.state, job.phase = "running", "vector"
+        job.cursor_left, job.cursor_right, job.processed = "a", "b", 10
+    scanning.release_for_restart("first", "vector-token")
+    assert scanning.claim() is None
+
+    def fail_batch(_session, job, *_args):
+        job.processed += 1
+        raise RuntimeError("injected write failure")
+
+    monkeypatch.setattr(text_refinement, "refine_batch", fail_batch)
+    assert text_refinement.process_next(text_refinement.BodyCache(), Event())
+    with Session(connection) as s:
+        assert s.get(Run, "first").state == "failed"
+        job = s.get(ScanTextRefinement, "first")
+        assert job.processed == 10
+        assert job.timing["stages"][0]["errors"] == 1
+        recorded_time = job.timing["elapsed_seconds"]
+
+    main.refine_run_text("first")
+    with Session(connection) as s:
+        job = s.get(ScanTextRefinement, "first")
+        assert (job.state, job.cursor_left, job.cursor_right, job.processed) == ("queued", "a", "b", 10)
+        assert s.get(Run, "first").state == "running"
+        assert job.timing["elapsed_seconds"] == recorded_time
+
+    main.cancel("first")
+    assert text_refinement.process_next(text_refinement.BodyCache(), Event())
+    with Session(connection) as s:
+        assert s.get(Run, "first").state == s.get(ScanTextRefinement, "first").state == "cancelled"

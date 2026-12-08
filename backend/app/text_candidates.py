@@ -7,7 +7,8 @@ import re
 from sqlalchemy import String, bindparam, case, func, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import ARRAY
 
-from .text_facts import MAX_TEXT, facts, normalized
+from .profiling import timed
+from .text_facts import MAX_TEXT, normalized, prepared_facts
 
 KEY_LIMIT = 64
 FACT_LIMIT = 48
@@ -20,6 +21,7 @@ def signature(prefix, text):
     return prefix + blake2b(text.encode(), digest_size=12).hexdigest()
 
 
+@timed("search_features", "生成正文摘要与检索特征")
 def search_keys(body, title="", *, fuzzy=True):
     if not body:
         return {}
@@ -29,7 +31,8 @@ def search_keys(body, title="", *, fuzzy=True):
     # Select stable keys for overlapping text. Shared statement frames do not
     # depend on their numeric value or whether the statement allows the action.
     values = {}
-    for fact in facts(body, title):
+    entries, _ = prepared_facts(body, title or "")
+    for fact in entries:
         key = signature("f", "\0".join((fact.frame, fact.dimension, *sorted(fact.scope))))
         variant = signature("v", str(fact.value if isinstance(fact.value, bool) else fact.value.normalize()))
         existing = values.setdefault(key, variant)
@@ -58,6 +61,7 @@ def exact_lookup(table, key, paragraph_id, document_id, exclude_same_document):
     return query.where(peer.paragraph_id < paragraph_id).order_by(peer.paragraph_id).limit(1).scalar_subquery()
 
 
+@timed("lexical_lookup", "检索字面与条款候选")
 def lexical_candidates(session, term, keys, paragraph_id, document_id, exclude_same_document):
     if not keys:
         return []

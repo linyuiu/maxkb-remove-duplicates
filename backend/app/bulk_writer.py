@@ -115,7 +115,7 @@ class StopSignal:
                 pass
 
 
-STATE_SQL = """SELECT token,state,cancel_requested,lease_until>clock_timestamp() AS live,
+STATE_SQL = """SELECT token,state,phase,cancel_requested,lease_until>clock_timestamp() AS live,
     batch_seq,batch_key,batch_delta FROM scan_runs WHERE id=%s"""
 
 
@@ -424,15 +424,19 @@ class BulkWriter:
             try:
                 if self.conn is None:
                     self._open()
-                    state=self.conn.execute("SELECT state,batch_seq,comparisons_done FROM scan_runs WHERE id=%s AND token=%s",(self.run_id,self.token)).fetchone()
-                    if state and state["state"]=="succeeded" and state["batch_seq"]==self.seq and state["comparisons_done"]==completed:
+                    state=self.conn.execute("SELECT state,phase,batch_seq,comparisons_done FROM scan_runs WHERE id=%s AND token=%s",(self.run_id,self.token)).fetchone()
+                    if state and (state["state"]=="succeeded" or state["phase"]=="text") and state["batch_seq"]==self.seq and state["comparisons_done"]==completed:
                         return
                 self.signal.check()
                 self.conn.execute("BEGIN")
                 self._lock_storage()
                 with measure("result_count", "核对最终结果数量"):
                     count_row=self.conn.execute(sql.SQL("SELECT count(*) AS n FROM {} WHERE run_id=%s").format(sql.Identifier(table_names(self.run_id)["pairs"])),(self.run_id,)).fetchone()
-                row=self.conn.execute("""UPDATE scan_runs SET state='succeeded',phase='done',finished_at=clock_timestamp(),
+                row=self.conn.execute("""UPDATE scan_runs SET
+                    state=CASE WHEN config->>'chunk_first' = 'true' THEN 'running' ELSE 'succeeded' END,
+                    phase=CASE WHEN config->>'chunk_first' = 'true' THEN 'text' ELSE 'done' END,
+                    finished_at=CASE WHEN config->>'chunk_first' = 'true' THEN NULL ELSE clock_timestamp() END,
+                    lease_until=NULL,
                     comparisons_done=%s,processed=total,cursor=total
                     WHERE id=%s AND token=%s AND state='running' AND NOT cancel_requested
                     AND lease_until>clock_timestamp() AND batch_seq=%s AND snapshot_ready

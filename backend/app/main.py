@@ -21,6 +21,7 @@ from .models import (
     ScanResultStorage,
     ScanParagraphRef,
     ScanTextRefinement,
+    ScanTiming,
     Operation,
     now,
     ScanEstimate,
@@ -795,20 +796,53 @@ def run_knowledge(run_id: str, s=Depends(db), user=Depends(auth)):
 def refine_run_text(run_id: str, user=Depends(auth)):
     with transaction() as s:
         run = get(s, Run, run_id)
-        result_models(s, run_id)
-        if run.state != "succeeded":
-            raise HTTPException(409, "扫描完成后可进行原文精排")
         if run.config.get("chunk_first") is not True:
             raise HTTPException(409, "历史扫描结果已保留，请新建扫描使用正文检测")
+        get_task(s, run.task_id, for_update=True)
+        result_models(s, run_id)
+        run = s.scalar(select(Run).where(Run.id == run_id).with_for_update(key_share=True)
+                       .execution_options(populate_existing=True))
+        if run.state == "failed" and run.phase == "text":
+            if s.scalar(select(Run.id).where(
+                Run.task_id == run.task_id, Run.state.in_(("running", "queued")),
+            ).limit(1)):
+                raise HTTPException(409, "任务已有活动运行")
+            run.state, run.finished_at, run.error = "running", None, None
+        elif run.state != "succeeded":
+            raise HTTPException(409, "正文检测将接在向量扫描之后自动运行")
         queue_text_refinement(s, run_id)
     return {"ok": True}
 
 
+@app.get("/api/runs/{run_id}/progress")
+def run_progress(run_id: str, s=Depends(db), user=Depends(auth)):
+    row = s.execute(select(
+        Run.state, Run.phase, Run.error, Run.cancel_requested, Run.total, Run.processed,
+        Run.pair_count, Run.comparisons_done, Run.comparisons_total, Run.finished_at,
+        Run.config["chunk_first"].as_boolean().label("chunk_first"),
+    ).where(Run.id == run_id)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "记录不存在")
+    return {**dict(row), "text_refinement": text_refinement_progress(
+        s.get(ScanTextRefinement, run_id), allow_updates=row["chunk_first"] is True,
+    )}
+
+
+@app.get("/api/runs/{run_id}/timing")
+def run_timing(run_id: str, s=Depends(db), user=Depends(auth)):
+    if s.scalar(select(Run.id).where(Run.id == run_id)) is None:
+        raise HTTPException(404, "记录不存在")
+    vector = s.get(ScanTiming, run_id)
+    job = s.get(ScanTextRefinement, run_id)
+    return {
+        "vector": vector.data if vector else None,
+        "text": {**job.timing, "state": job.state} if job and job.timing else None,
+    }
+
+
 @app.get("/api/runs/{run_id}/text-refinement")
 def get_run_text_refinement(run_id: str, s=Depends(db), user=Depends(auth)):
-    run = get(s, Run, run_id)
-    return text_refinement_progress(s.get(ScanTextRefinement, run_id),
-                                    allow_updates=run.config.get("chunk_first") is True)
+    return run_progress(run_id, s=s)["text_refinement"]
 
 
 def pair_has_full_body_match(Pair, ParagraphSnapshot):
@@ -860,6 +894,11 @@ def pairs(
     models = result_models(s, run_id)
     Pair, ParagraphSnapshot = models.Pair, models.ParagraphSnapshot
     refinement = s.get(ScanTextRefinement, run_id)
+    job_progress = text_refinement_progress(refinement, allow_updates=run.config.get("chunk_first") is True)
+    if run.phase == "text" or (job_progress and job_progress["state"] in {"queued", "running"}):
+        # The phase has its own progress. Avoid counting or filtering unfinished
+        # results while the worker is updating them.
+        return {"run": serialize(run), "total": 0, "items": [], "text_refinement": job_progress}
     refined = refinement is not None and refinement.state == "succeeded"
     text_ready = refined and refinement.version == TEXT_DETECTION_VERSION
     q = select(Pair).where(Pair.run_id == run_id)
@@ -932,8 +971,7 @@ def pairs(
             ),
         })
     return {"run": serialize(run), "total": total, "items": items,
-            "text_refinement": text_refinement_progress(refinement,
-                                                       allow_updates=run.config.get("chunk_first") is True)}
+            "text_refinement": job_progress}
 
 
 class ReviewBody(BaseModel):

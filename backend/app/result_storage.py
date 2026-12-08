@@ -83,7 +83,7 @@ def models_for_run(run_id):
     )
     Index(f"{names['terms']}_doc", terms.c.term, terms.c.document_id, terms.c.paragraph_id)
     Index(f"{names['terms']}_val", terms.c.term, terms.c.variant, terms.c.paragraph_id)
-    Index(f"{names['terms']}_exact", terms.c.paragraph_id, postgresql_where=exact_terms(terms))
+    Index(f"{names['terms']}_anchor", terms.c.paragraph_id)
     classes = {}
     for name, table in (("Pair", pairs), ("ParagraphSnapshot", paragraphs), ("Decision", decisions)):
         model = type(name, (), {})

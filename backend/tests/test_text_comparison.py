@@ -102,23 +102,14 @@ def test_text_search_can_retrieve_polarity_variants_without_shared_trigrams():
     assert any(key.startswith("f") for key in set(lhs) & set(rhs))
 
 
-def test_model_evidence_requires_verbatim_quotes(monkeypatch):
-    import json
+def test_insert_only_diff_retains_keyword_and_evidence(monkeypatch):
+    original = text_comparison.SequenceMatcher
 
-    import httpx
-    from app import text_semantic_review
+    def verify(_junk, left, right, **options):
+        assert not isinstance(left, str) or (left and right)
+        return original(_junk, left, right, **options)
 
-    result = {"relation": "conflict", "left_quote": "可以预览", "right_quote": "仅提供下载"}
-
-    def answer(request):
-        assert json.loads(request.content)["stream"] is False
-        return httpx.Response(200, json={"response": json.dumps(result)})
-
-    make_client = httpx.Client
-    monkeypatch.setattr(text_semantic_review.httpx, "Client",
-                        lambda **_: make_client(transport=httpx.MockTransport(answer)))
-    model = ("http://localhost:11434/api/generate", "local-model")
-    left, right = ("可以预览当前文件。", ""), ("仅提供下载功能。", "")
-    assert text_semantic_review.review(model, left, right, [])[0]["source"] == "model"
-    result["left_quote"] = "原文没有这句"
-    assert text_semantic_review.review(model, left, right, []) == []
+    monkeypatch.setattr(text_comparison, "SequenceMatcher", verify)
+    result = compare("订单签收后可申请退款。", "订单签收后仅黄金会员可申请退款。")
+    assert result["kind"] == "difference"
+    assert result["differences"][0]["right_change"] == "仅黄金会员"

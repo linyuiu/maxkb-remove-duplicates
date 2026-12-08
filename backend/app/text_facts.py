@@ -1,12 +1,14 @@
 """Bounded sentence signatures for finding potentially incompatible statements."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import lru_cache
+from sys import getsizeof
+from threading import Lock
 import re
 import unicodedata
 
+from .profiling import timed
 from .text_comparison import excerpt
 
 MAX_TEXT = 16_384
@@ -37,7 +39,7 @@ SCALES = {"十": 10, "百": 100, "千": 1000}
 TIME_UNITS = {"小时": 3600, "分钟": 60, "秒": 1}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Fact:
     frame: str
     dimension: str
@@ -112,17 +114,58 @@ def facts(body, title=""):
                 yield Fact(frame, dimension, value, text[match.start():unit.end()], sentence, scope)
 
 
-@lru_cache(maxsize=128)
-def indexed_facts(body, title):
+FACT_CACHE_BYTES = 16 * 1024**2
+FACT_CACHE_INPUT = MAX_TEXT + 512
+_fact_cache = OrderedDict()
+_fact_cache_bytes = 0
+_fact_cache_lock = Lock()
+
+
+def prepared_facts(body, title):
+    global _fact_cache_bytes
+    body = body[:MAX_TEXT]
+    if len(body) + len(title) > FACT_CACHE_INPUT:
+        return build_fact_index(body, title)
+    key = body, title
+    with _fact_cache_lock:
+        if key in _fact_cache:
+            _fact_cache.move_to_end(key)
+            return _fact_cache[key][0]
+    prepared = build_fact_index(body, title)
+    entries, index = prepared
+    # Conservatively count repeated references to strings and scopes again.
+    size = getsizeof(body) + getsizeof(title) + getsizeof(entries) + getsizeof(index)
+    size += sum(getsizeof(fact) + sum(map(getsizeof, (
+        fact.frame, fact.dimension, fact.value, fact.displayed, fact.sentence, fact.scope,
+    ))) + sum(map(getsizeof, fact.scope)) for fact in entries)
+    size += sum(getsizeof(frame) + getsizeof(values) for frame, values in index.items())
+    if size <= FACT_CACHE_BYTES:
+        with _fact_cache_lock:
+            if key in _fact_cache:
+                return _fact_cache[key][0]
+            while len(_fact_cache) >= 512 or _fact_cache_bytes + size > FACT_CACHE_BYTES:
+                _, (_, evicted_size) = _fact_cache.popitem(last=False)
+                _fact_cache_bytes -= evicted_size
+            _fact_cache[key] = prepared, size
+            _fact_cache_bytes += size
+    return prepared
+
+
+@timed("fact_extract", "提取条款与适用范围")
+def build_fact_index(body, title):
+    entries = tuple(facts(body, title))
     result = defaultdict(dict)
-    for fact in facts(body, title):
+    for fact in entries:
         result[fact.frame, fact.dimension, fact.scope].setdefault(fact.value, fact)
-    return result
+    return entries, result
 
 
+@timed("fact_compare", "对照条款和冲突证据")
 def find_conflicts(left, right, left_title="", right_title=""):
-    left_facts = indexed_facts(left[:MAX_TEXT], left_title[:512])
-    right_facts = indexed_facts(right[:MAX_TEXT], right_title[:512])
+    _, left_facts = prepared_facts(left, left_title[:512])
+    _, right_facts = prepared_facts(right, right_title[:512])
+    if not left_facts or not right_facts:
+        return []
     evidence, seen = [], set()
     for key, lhs in left_facts.items():
         rhs = right_facts.get(key)

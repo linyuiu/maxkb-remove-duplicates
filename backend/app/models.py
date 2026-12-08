@@ -142,11 +142,13 @@ class ScanTextRefinement(Base):
     phase: Mapped[str] = mapped_column(String(16), default="index", server_default="index")
     paragraph_cursor: Mapped[str] = mapped_column(String(36), default="", server_default="")
     paragraphs_processed: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # Retain stored counters from earlier versions for schema compatibility.
     model_attempted: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     model_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     cursor_left: Mapped[str] = mapped_column(String(36), default="", server_default="")
     cursor_right: Mapped[str] = mapped_column(String(36), default="", server_default="")
     error: Mapped[str | None] = mapped_column(Text)
+    timing: Mapped[dict | None] = mapped_column(JSON)
 
 
 class ScanResultStorage(Base):

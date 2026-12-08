@@ -11,6 +11,7 @@ log = logging.getLogger(__name__)
 class BackgroundRuntime:
     def __init__(self):
         self.stopped = threading.Event()
+        self.refinement_ready = threading.Event()
         self.control = scanning.ScanControl()
         self.lock = threading.Lock()
         self.active_job = None
@@ -39,6 +40,7 @@ class BackgroundRuntime:
                         if not self.stopped.is_set():
                             scanning.execute(*job, control=self.control)
                     finally:
+                        self.refinement_ready.set()
                         try:
                             if self.stopped.is_set():
                                 scanning.release_for_restart(*job)
@@ -64,13 +66,15 @@ class BackgroundRuntime:
         while not self.stopped.is_set():
             try:
                 if not text_refinement.process_next(cache, self.stopped):
-                    self.stopped.wait(2)
+                    self.refinement_ready.wait(2)
+                    self.refinement_ready.clear()
             except Exception:
                 log.exception("原文精排队列异常")
                 self.stopped.wait(5)
 
     def stop(self):
         self.stopped.set()
+        self.refinement_ready.set()
         self.control.request_stop()
         # Release the lease immediately even if an I/O operation is still unwinding.
         with self.lock:

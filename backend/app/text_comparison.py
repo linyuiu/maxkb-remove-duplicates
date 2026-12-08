@@ -1,7 +1,10 @@
 """Bounded literal comparison of stored paragraph bodies."""
 
 from difflib import SequenceMatcher
+from functools import lru_cache
 import re
+
+from .profiling import measure, timed
 
 BODY_EDGE_WHITESPACE = " \t\r\n\f\v"
 MAX_ALIGN_CHARS = 16_384
@@ -55,6 +58,15 @@ def bounded_containment(long_body, short_body):
     return None
 
 
+@lru_cache(maxsize=2048)
+def split_short_body(body):
+    return CLAUSE_END.split(body)
+
+
+def split_body(body):
+    return split_short_body(body) if len(body) <= 4096 else CLAUSE_END.split(body)
+
+
 def key_terms(clause):
     return [term.replace(" ", "").replace("\t", "") for term in KEY_TERMS.findall(clause)]
 
@@ -69,6 +81,7 @@ def common_edges(left, right):
     return prefix, suffix
 
 
+@timed("body_compare", "正文一致、包含与重合判断")
 def compare_bodies(left, right):
     """Compare normalized bodies, with comparison coverage for each side."""
     if not left or not right:
@@ -96,9 +109,14 @@ def compare_bodies(left, right):
 
     if max(len(left), len(right)) > MAX_ALIGN_CHARS:
         return {"kind": "review", "reason": "limit"}
-    left_clauses = CLAUSE_END.split(left)
-    right_clauses = CLAUSE_END.split(right)
-    if max(len(left_clauses), len(right_clauses)) > MAX_CLAUSES:
+    with measure("clause_align", "分句对齐"):
+        left_clauses = split_body(left)
+        right_clauses = split_body(right)
+        if max(len(left_clauses), len(right_clauses)) <= MAX_CLAUSES:
+            clauses = SequenceMatcher(None, left_clauses, right_clauses, autojunk=False).get_opcodes()
+        else:
+            clauses = None
+    if clauses is None:
         return {"kind": "review", "reason": "limit"}
 
     common = 0
@@ -106,8 +124,7 @@ def compare_bodies(left, right):
     limited = False
     changes = []
     critical = []
-    alignment = SequenceMatcher(None, left_clauses, right_clauses, autojunk=False)
-    for tag, i, j, k, m in alignment.get_opcodes():
+    for tag, i, j, k, m in clauses:
         if tag == "equal":
             common += sum(map(len, left_clauses[i:j]))
             continue
@@ -129,13 +146,24 @@ def compare_bodies(left, right):
                 limited = True
                 continue
             work_left -= work
-            diff = SequenceMatcher(None, a_middle, b_middle, autojunk=False)
-            shared_middle = sum(block.size for block in diff.get_matching_blocks())
+            # With one empty side, there is no shared middle and the change
+            # has one known span. Avoid allocating a character matcher.
+            diff = None
+            shared_middle = 0
+            if a_middle and b_middle:
+                with measure("char_align", "变化片段字符对齐"):
+                    diff = SequenceMatcher(None, a_middle, b_middle, autojunk=False)
+                    shared_middle = sum(block.size for block in diff.get_matching_blocks())
             common += shared_middle
             same = prefix + suffix + shared_middle
             important = 2 * same >= 0.55 * (len(a) + len(b)) and key_terms(a) != key_terms(b)
             found = critical if important else changes
-            for op, a_start, a_end, b_start, b_end in diff.get_opcodes():
+            if len(found) >= MAX_EVIDENCE or (not a_middle and not b_middle):
+                continue
+            with measure("diff_evidence", "生成差异定位"):
+                opcodes = (diff.get_opcodes() if diff is not None else
+                           [("replace", 0, len(a_middle), 0, len(b_middle))])
+            for op, a_start, a_end, b_start, b_end in opcodes:
                 if op == "equal" or len(found) >= MAX_EVIDENCE:
                     continue
                 a_start, a_end = a_start + prefix, a_end + prefix

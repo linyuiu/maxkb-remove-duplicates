@@ -79,7 +79,7 @@ def release_for_restart(run_id, token):
         run = s.execute(
             select(Run).where(Run.id == run_id).with_for_update(key_share=True)
         ).scalar_one()
-        if run.state == "running" and run.token == token:
+        if run.state == "running" and run.phase != "text" and run.token == token:
             run.lease_until = now() - timedelta(seconds=1)
             run.error = (
                 "后端停止，临时向量快照无法延续；下次启动创建新运行重扫，部分结果保留"
@@ -87,7 +87,7 @@ def release_for_restart(run_id, token):
 
 
 def check_lease(run, token):
-    if run.token != token or run.state != "running" or run.lease_until <= now():
+    if run.token != token or run.state != "running" or not run.lease_until or run.lease_until <= now():
         raise Stopped("执行租约已失效")
     if run.cancel_requested:
         raise Stopped("用户取消")
@@ -167,7 +167,7 @@ def heartbeat(run_id, token, stop, signal=None):
                     signal.check()
                     state = conn.execute(STATE_SQL, (run_id,)).fetchone()
                     # Completion is acknowledged by the writer; it needs no more renewal.
-                    if state and state["token"] == token and state["state"] == "succeeded":
+                    if state and state["token"] == token and (state["state"] == "succeeded" or state["phase"] == "text"):
                         return
                     check_state(state, token)
                     current = time.monotonic()
@@ -370,7 +370,7 @@ def execute(run_id, token, control=None):
                 s.execute(text("SET LOCAL statement_timeout = '5s'"))
                 run = s.execute(select(Run).where(Run.id == run_id, Run.token == token)
                                 .with_for_update(key_share=True)).scalar_one_or_none()
-                if run and (run.state in {"succeeded", "failed", "cancelled"}
+                if run and (run.phase == "text" or run.state in {"succeeded", "failed", "cancelled"}
                             or (run.lease_until and run.lease_until > now())):
                     statement = insert(ScanTiming).values(run_id=run_id,data=profile.snapshot())
                     s.execute(statement.on_conflict_do_update(index_elements=["run_id"],set_={"data":statement.excluded.data}))
@@ -417,7 +417,7 @@ def _execute(run_id, token, control=None):
                 if (
                     run.token == token
                     and run.state == "running"
-                    and run.lease_until > now()
+                    and run.lease_until is not None and run.lease_until > now()
                 ):
                     run.state = "cancelled" if run.cancel_requested else "failed"
                     run.error, run.finished_at = str(exc), now()

@@ -5,7 +5,7 @@ import { parseRoute, routeHash } from "./navigation";
 const initialRoute = parseRoute(window.location.hash);
 import { PreviewCache } from "./previewCache";
 import RunTimingDialog from "./components/RunTimingDialog.vue";
-import type { ScanTiming } from "./scanTiming";
+import type { ScanTiming, TextDetectionTiming } from "./scanTiming";
 const previewCache = new PreviewCache();
 const KnowledgeIngestion=defineAsyncComponent(()=>import("./components/KnowledgeIngestion.vue"));
 type Row = Record<string, any>;
@@ -87,6 +87,7 @@ const selectedRun = ref<Row | null>(null),
   page = ref(1);
 const timingOpen = ref(false);
 const timingTarget = ref<Row | null>(null);
+const timingDetails = ref<{ vector: ScanTiming | null; text: TextDetectionTiming | null } | null>(null);
 const timingRun = computed(() => {
   const id = timingTarget.value?.id;
   return (
@@ -95,14 +96,22 @@ const timingRun = computed(() => {
   );
 });
 const timingProfile = computed<ScanTiming | null>(() => {
-  const profile = timingRun.value?.config?.timings as ScanTiming | undefined;
+  const profile = timingDetails.value?.vector ?? (timingRun.value?.config?.timings as ScanTiming | undefined);
   return profile?.version === 1 && profile.run_id === timingRun.value?.id
     ? profile
     : null;
 });
+async function refreshTiming() {
+  const runId = timingTarget.value?.id;
+  if (!runId) return;
+  const detail = await api("/runs/" + runId + "/timing");
+  if (timingTarget.value?.id === runId) timingDetails.value = detail;
+}
 function openTiming(run: Row) {
   timingTarget.value = run;
+  timingDetails.value = null;
   timingOpen.value = true;
+  void action(refreshTiming);
 }
 const defaultPairFilter = {
   status: "",
@@ -116,12 +125,16 @@ const defaultPairFilter = {
 const filter = ref({ ...defaultPairFilter });
 const textRefinement = computed(() => selectedRun.value?.text_refinement);
 const textReady = computed(() => textRefinement.value?.state === "succeeded" && textRefinement.value?.version >= 2);
+const textPending = computed(() =>
+  selectedRun.value?.phase === "text" || textRefinementActive(textRefinement.value?.state),
+);
 const textProgress = computed(() => {
   const job = textRefinement.value;
+  if (!job || job.state === "queued") return "向量扫描完成，正在等待正文检测";
   const supplement = selectedRun.value?.config?.text_search ? "模糊正文" : "相同正文";
-  if (job?.phase === "index") return `建立${supplement}索引 · 已处理 ${job.paragraphs_processed} 段`;
-  if (job?.phase === "discover") return `补查${supplement} · 已检查 ${job.paragraphs_processed} 段`;
-  return `原文精排 ${job?.processed ?? 0} / ${selectedRun.value?.pair_count ?? 0} 对`;
+  if (job.phase === "index") return `建立${supplement}索引 · 已处理 ${job.paragraphs_processed} 段`;
+  if (job.phase === "discover") return `补查${supplement} · 已检查 ${job.paragraphs_processed} 段`;
+  return `正文检测 ${job.processed} / ${selectedRun.value?.pair_count ?? 0} 对`;
 });
 const textReviewLabels: Record<string, string> = {
   exact: "正文一致",
@@ -649,23 +662,32 @@ async function selectTextView(view: string) {
 function textRefinementActive(state?: string) {
   return state === "queued" || state === "running";
 }
-async function startTextRefinement() {
-  const runId = selectedRun.value?.id;
-  if (!runId) return;
+async function startTextRefinement(row = selectedRun.value) {
+  if (!row) return;
   await action(async () => {
-    await post("/runs/" + runId + "/text-refinement");
-    if (selectedRun.value?.id === runId) await loadPairs();
+    await post("/runs/" + row.id + "/text-refinement");
+    if (selectedRun.value?.id === row.id) await refreshRunProgress(row);
+    else runs.value = await api("/runs?page=" + runPage.value);
   });
 }
-async function refreshTextRefinement(run: Row) {
-  const progress = await api("/runs/" + run.id + "/text-refinement");
+async function refreshRunProgress(run: Row) {
+  const progress = await api("/runs/" + run.id + "/progress");
   const selected = selectedRun.value;
   if (!selected || selected.id !== run.id) return;
-  if (textRefinementActive(progress?.state)) {
-    selected.text_refinement = progress;
-  } else {
+  const finished = progress.state !== "running" && progress.state !== "queued"
+    && !textRefinementActive(progress.text_refinement?.state);
+  if (finished) {
     page.value = 1;
     await loadPairs();
+  } else {
+    selectedRun.value = {
+      ...selected, ...progress,
+      config: {
+        ...selected.config,
+        actual_comparisons: progress.comparisons_total,
+        processed_comparisons: progress.comparisons_done,
+      },
+    };
   }
 }
 function formatTextCoverage(value: number) {
@@ -880,11 +902,12 @@ onMounted(async () => {
   timer = setInterval(async () => {
     if (!user.value || busy.value) return;
     try {
-      runs.value = await api("/runs?page=" + runPage.value);
-      if (selectedRun.value && selectedRun.value.state !== "succeeded") {
-        await loadPairs();
-      } else if (selectedRun.value && textRefinementActive(textRefinement.value?.state)) {
-        await refreshTextRefinement(selectedRun.value);
+      if (selectedRun.value) {
+        if (["queued", "running"].includes(selectedRun.value.state) || textRefinementActive(textRefinement.value?.state)) {
+          await refreshRunProgress(selectedRun.value);
+        }
+      } else {
+        runs.value = await api("/runs?page=" + runPage.value);
       }
     } catch {}
   }, 5000);
@@ -1251,40 +1274,30 @@ onUnmounted(() => {
                       "
                       >{{ stateLabels[row.state] }}</el-tag
                     >
-                    <div v-if="row.cancel_requested" class="small muted">
+                    <div v-if="row.cancel_requested && row.state === 'running'" class="small muted">
                       正在取消
                     </div></template
                   ></el-table-column
-                ><el-table-column label="进度" min-width="180"
-                  ><template #default="{ row }"
-                    ><el-progress
-                      :percentage="
-                        row.state === 'succeeded'
-                          ? 100
-                          : row.total
-                            ? Math.min(
-                                99,
-                                Math.round(
-                                  (row.config.actual_comparisons
-                                    ? (row.config.processed_comparisons || 0) /
-                                      row.config.actual_comparisons
-                                    : row.processed / row.total) * 100,
-                                ),
-                              )
-                            : 0
-                      "
-                    /><span class="small muted"
-                      >{{
-                        row.phase === "snapshot"
-                          ? "提取快照"
-                          : row.phase === "done"
-                            ? "完成"
-                            : "比较向量"
-                      }}
-                      · {{ row.processed }} / {{ row.total }} chunks</span
-                    ></template
-                  ></el-table-column
-                ><el-table-column
+                >
+                <el-table-column label="进度" min-width="180">
+                  <template #default="{ row }">
+                    <span v-if="row.phase === 'text'" class="small muted">正文检测</span>
+                    <template v-else>
+                      <el-progress :percentage="row.state === 'succeeded'
+                        ? 100
+                        : row.total
+                          ? Math.min(99, Math.round((row.config.actual_comparisons
+                              ? (row.config.processed_comparisons || 0) / row.config.actual_comparisons
+                              : row.processed / row.total) * 100))
+                          : 0" />
+                      <span class="small muted">
+                        {{ row.phase === "snapshot" ? "提取快照" : row.phase === "done" ? "完成" : "比较向量" }}
+                        · {{ row.processed }} / {{ row.total }} chunks
+                      </span>
+                    </template>
+                  </template>
+                </el-table-column>
+                <el-table-column
                   prop="pair_count"
                   label="向量候选对"
                   width="115"
@@ -1305,8 +1318,8 @@ onUnmounted(() => {
                         tasks.some((task) => task.id === row.task_id)
                       "
                       text
-                      @click="runAction(row, 'resume')"
-                      >重新扫描</el-button
+                      @click="row.state === 'failed' && row.phase === 'text' ? startTextRefinement(row) : runAction(row, 'resume')"
+                      >{{ row.state === 'failed' && row.phase === 'text' ? '重试正文检测' : '重新扫描' }}</el-button
                     >
                     <el-button
                       v-if="
@@ -1350,18 +1363,21 @@ onUnmounted(() => {
               <div>
                 <h1>
                   {{ selectedRun.config.task_name }}
-                  <el-tag>{{ stateLabels[selectedRun.state] }}</el-tag>
+                  <el-tag>{{ textRefinementActive(textRefinement?.state) ? "正文检测中" : stateLabels[selectedRun.state] }}</el-tag>
                 </h1>
               </div>
               <div>
                 <el-button @click="openTiming(selectedRun)">耗时分析</el-button>
                 <el-button @click="action(loadPairs)">刷新结果</el-button>
                 <el-button
-                  v-if="selectedRun.config.chunk_first && selectedRun.state === 'succeeded' && (!textRefinement || textRefinement.state === 'failed' || (textRefinement.state === 'succeeded' && !textReady))"
+                  v-if="selectedRun.config.chunk_first && (
+                    (selectedRun.state === 'failed' && selectedRun.phase === 'text') ||
+                    (selectedRun.state === 'succeeded' && (!textRefinement || textRefinement.state === 'failed'))
+                  )"
                   type="primary"
                   :loading="busy"
-                  @click="startTextRefinement"
-                  >{{ textRefinement?.state === "failed" ? "重试正文检测" : "检测重复与冲突" }}</el-button
+                  @click="startTextRefinement()"
+                  >{{ textRefinement?.state === "failed" ? "重试正文检测" : "继续正文检测" }}</el-button
                 >
               </div>
             </div>
@@ -1370,17 +1386,17 @@ onUnmounted(() => {
               :title="selectedRun.error"
               type="error"
               :closable="false" /><el-alert
-              v-if="selectedRun.state !== 'succeeded'"
+              v-if="selectedRun.state !== 'succeeded' && !textPending"
               title="当前结果尚不完整，仅供查看；扫描成功后可进行人工处理。"
               type="warning"
               :closable="false" />
-            <el-alert v-if="textRefinement?.error" :title="textRefinement.error" type="error" :closable="false" />
+            <el-alert v-if="textRefinement?.error && !selectedRun.error" :title="textRefinement.error" type="error" :closable="false" />
             <el-alert
-              v-else-if="textRefinementActive(textRefinement?.state)"
+              v-else-if="textPending && selectedRun.state !== 'failed' && selectedRun.state !== 'cancelled'"
               :title="textProgress"
               type="info"
               :closable="false" />
-            <el-alert v-if="textReady && textRefinement.model_failures" title="部分模型复核未完成，仍可查看规则检测结果" type="warning" :closable="false" />
+            <template v-if="!textPending">
             <el-tabs v-if="textReady" :model-value="filter.text_view" @update:model-value="selectTextView">
               <el-tab-pane label="重复正文" name="duplicate" />
               <el-tab-pane label="可能冲突" name="conflict" />
@@ -1609,7 +1625,7 @@ onUnmounted(() => {
               :total="total"
               layout="prev,pager,next,total"
               @current-change="action(loadPairs)"
-          /></template>
+          /></template></template>
 
           <template v-else-if="tab === 'operations'"
             ><div class="page-heading">
@@ -2230,6 +2246,7 @@ onUnmounted(() => {
     :run-id="timingRun?.id || ''"
     :task-name="timingRun?.config?.task_name || ''"
     :profile="timingProfile"
-    @refresh="action(refresh)"
+    :text-profile="timingDetails?.text || null"
+    @refresh="action(refreshTiming)"
   />
 </template>

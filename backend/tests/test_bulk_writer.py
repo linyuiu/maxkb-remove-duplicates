@@ -143,10 +143,13 @@ def test_50000_result_batch_and_tail_are_fully_committed(snapshot_db,monkeypatch
         assert s.scalar(select(func.count()).select_from(Pair))==50003
 
 
-def test_completion_acknowledges_lost_commit_only_after_all_results(snapshot_db,monkeypatch):
+@pytest.mark.parametrize("chunk_first", [False, True])
+def test_completion_acknowledges_lost_commit_only_after_all_results(snapshot_db,monkeypatch,chunk_first):
+    from app.models import ScanTextRefinement
     with snapshot_db.sessions.begin() as s:
         run=s.get(Run,"run")
         run.snapshot_ready=True
+        run.config = {**run.config, "chunk_first": chunk_first}
         run.comparisons_total=1
         run.total=2
     with BulkWriter("run","token") as writer:
@@ -164,7 +167,12 @@ def test_completion_acknowledges_lost_commit_only_after_all_results(snapshot_db,
         assert len(calls)==1
     with snapshot_db.sessions() as s:
         run=s.get(Run,"run")
-        assert run.state=="succeeded" and run.pair_count==1 and run.comparisons_done==1
+        assert run.pair_count == 1 and run.comparisons_done == 1
+        if chunk_first:
+            assert (run.state, run.phase, run.finished_at, run.lease_until) == ("running", "text", None, None)
+            assert s.get(ScanTextRefinement, "run").state == "queued"
+        else:
+            assert (run.state, run.phase) == ("succeeded", "done")
 
 
 def test_progress_has_one_five_second_throttle_and_does_not_rewrite_config(snapshot_db,monkeypatch):

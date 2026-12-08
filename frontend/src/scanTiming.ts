@@ -66,3 +66,11 @@ export type ScanTiming = {
     };
   };
 };
+
+export type TextDetectionTiming = {
+  state: string;
+  elapsed_seconds: number;
+  unmeasured_seconds: number;
+  counters: Record<string, number>;
+  stages: TimingStage[];
+};
