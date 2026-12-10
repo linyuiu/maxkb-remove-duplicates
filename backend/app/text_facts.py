@@ -1,6 +1,8 @@
 """Bounded sentence signatures for finding potentially incompatible statements."""
 
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from sys import getsizeof
@@ -116,39 +118,71 @@ def facts(body, title=""):
 
 FACT_CACHE_BYTES = 16 * 1024**2
 FACT_CACHE_INPUT = MAX_TEXT + 512
-_fact_cache = OrderedDict()
-_fact_cache_bytes = 0
-_fact_cache_lock = Lock()
+
+
+class FactCache:
+    def __init__(self, max_bytes, max_entries, *, track=False):
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.entries = OrderedDict()
+        self.bytes = self.peak_bytes = 0
+        self.lock = Lock()
+        self.stats = Counter() if track else None
+
+    def get(self, body, title):
+        key = body, title
+        with self.lock:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                if self.stats is not None:
+                    self.stats["fact_cache_hits"] += 1
+                return self.entries[key][0]
+            if self.stats is not None:
+                self.stats["fact_cache_misses"] += 1
+        prepared = build_fact_index(body, title)
+        entries, index = prepared
+        # Count the retained inputs, containers and evidence conservatively.
+        size = getsizeof(body) + getsizeof(title) + getsizeof(entries) + getsizeof(index)
+        size += sum(getsizeof(fact) + sum(map(getsizeof, (
+            fact.frame, fact.dimension, fact.value, fact.displayed, fact.sentence, fact.scope,
+        ))) + sum(map(getsizeof, fact.scope)) for fact in entries)
+        size += sum(getsizeof(frame) + getsizeof(values) for frame, values in index.items())
+        if size <= self.max_bytes:
+            with self.lock:
+                if key in self.entries:
+                    return self.entries[key][0]
+                while len(self.entries) >= self.max_entries or self.bytes + size > self.max_bytes:
+                    _, (_, evicted_size) = self.entries.popitem(last=False)
+                    self.bytes -= evicted_size
+                    if self.stats is not None:
+                        self.stats["fact_cache_evictions"] += 1
+                self.entries[key] = prepared, size
+                self.bytes += size
+                self.peak_bytes = max(self.peak_bytes, self.bytes)
+        return prepared
+
+
+_default_fact_cache = FactCache(FACT_CACHE_BYTES, 512)
+_run_fact_cache = ContextVar("run_fact_cache", default=None)
+
+
+@contextmanager
+def use_fact_cache(cache):
+    token = _run_fact_cache.set(cache)
+    try:
+        yield
+    finally:
+        _run_fact_cache.reset(token)
 
 
 def prepared_facts(body, title):
-    global _fact_cache_bytes
     body = body[:MAX_TEXT]
+    cache = _run_fact_cache.get()
+    if cache is not None:
+        return cache.get(body, title)
     if len(body) + len(title) > FACT_CACHE_INPUT:
         return build_fact_index(body, title)
-    key = body, title
-    with _fact_cache_lock:
-        if key in _fact_cache:
-            _fact_cache.move_to_end(key)
-            return _fact_cache[key][0]
-    prepared = build_fact_index(body, title)
-    entries, index = prepared
-    # Conservatively count repeated references to strings and scopes again.
-    size = getsizeof(body) + getsizeof(title) + getsizeof(entries) + getsizeof(index)
-    size += sum(getsizeof(fact) + sum(map(getsizeof, (
-        fact.frame, fact.dimension, fact.value, fact.displayed, fact.sentence, fact.scope,
-    ))) + sum(map(getsizeof, fact.scope)) for fact in entries)
-    size += sum(getsizeof(frame) + getsizeof(values) for frame, values in index.items())
-    if size <= FACT_CACHE_BYTES:
-        with _fact_cache_lock:
-            if key in _fact_cache:
-                return _fact_cache[key][0]
-            while len(_fact_cache) >= 512 or _fact_cache_bytes + size > FACT_CACHE_BYTES:
-                _, (_, evicted_size) = _fact_cache.popitem(last=False)
-                _fact_cache_bytes -= evicted_size
-            _fact_cache[key] = prepared, size
-            _fact_cache_bytes += size
-    return prepared
+    return _default_fact_cache.get(body, title)
 
 
 @timed("fact_extract", "提取条款与适用范围")

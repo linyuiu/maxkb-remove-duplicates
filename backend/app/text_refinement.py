@@ -1,15 +1,20 @@
 """Refine stored vector candidates in resumable, bounded transactions."""
 
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from functools import lru_cache
+import json
 import logging
+from multiprocessing import get_context
 from sys import getsizeof
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import Float, Integer, JSON, String, bindparam, column, func, or_, select, text, tuple_
+from sqlalchemy import Float, Integer, JSON, String, Text, bindparam, cast, column, func, or_, select, text, tuple_
 from sqlalchemy.orm import lazyload
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 
 from .db import transaction
 from .models import Run, ScanParagraphRef, ScanTextRefinement, now, uid
@@ -17,16 +22,17 @@ from .profiling import RunTiming, count, measure, timed
 from .result_storage import exact_terms, result_models
 from .text_candidates import exact_lookup, lexical_candidates, search_keys
 from .text_comparison import RANKS, compare_bodies, normalize_body
-from .text_facts import find_conflicts
+from .text_facts import FactCache, find_conflicts, use_fact_cache
+from .text_resources import TextResources
 
 log = logging.getLogger(__name__)
-BATCH_SIZE = 512
+BATCH_SIZE = 1024
 DISCOVERY_BATCH_SIZE = 16
+INDEX_BATCH_SIZE = 64
 HASH_BATCH_SIZE = 128
 VERSION = 2
 BATCH_SECONDS = 0.75
-CACHE_BYTES = 16 * 1024**2
-CACHE_ENTRIES = 2048
+CACHE_ENTRIES = 100_000
 COMPARE_CACHE_CHARS = 4096
 PREFETCH_MAX_CHARS = 8192
 ACTIVE = ("queued", "running")
@@ -53,46 +59,101 @@ def progress(job, *, allow_updates=True):
 
 
 class BodyCache:
-    def __init__(self):
+    def __init__(self, *, resources=None):
+        self.resources = resources or TextResources.detect(parallel=False)
+        self.cache_bytes = self.resources.parent_cache_bytes // 2
+        self.workers = self.resources.workers
+        self.pool = None
         self.run_id = None
         self.bodies = OrderedDict()
-        self.bytes = 0
+        self.gram_popularity = OrderedDict()
+        self.bytes = self.peak_bytes = 0
+        self.stats = Counter()
+        self.facts = FactCache(self.cache_bytes, CACHE_ENTRIES, track=True)
         self.classify_cached = lru_cache(maxsize=1024)(classify)
 
     def compare(self, left, right, *, conflict_only):
-        if sum(len(text) for text in (*left, *right)) <= COMPARE_CACHE_CHARS:
-            return self.classify_cached(left, right, conflict_only=conflict_only)
-        return classify(left, right, conflict_only=conflict_only)
+        return compare_cached(self.classify_cached, left, right, conflict_only)
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(cancel_futures=True)
+            self.pool = None
+
+    def compare_batch(self, tasks):
+        if self.workers > 1 and len(tasks) >= 64:
+            try:
+                with measure("parallel_compare", "并行核对候选正文"):
+                    if self.pool is None:
+                        self.pool = ProcessPoolExecutor(
+                            max_workers=self.workers, mp_context=get_context("spawn"),
+                            initializer=initialize_text_worker,
+                            initargs=(self.resources.worker_cache_bytes,),
+                        )
+                    chunksize = max(1, min(32, len(tasks) // (4 * self.workers)))
+                    results = list(self.pool.map(compare_worker, tasks, chunksize=chunksize))
+                count("parallel_compared_pairs", len(tasks))
+                return results
+            except (BrokenProcessPool, OSError):
+                log.warning("正文检测进程池不可用，切换到单进程")
+                self.close()
+                self.workers = 1
+        return [self.compare(left, right, conflict_only=conflict_only)
+                for left, right, conflict_only in tasks]
 
     def select_run(self, run_id):
         if self.run_id != run_id:
             self.run_id = run_id
             self.classify_cached.cache_clear()
             self.bodies.clear()
-            self.bytes = 0
+            self.gram_popularity.clear()
+            self.bytes = self.peak_bytes = 0
+            self.stats.clear()
+            self.facts = FactCache(self.cache_bytes, CACHE_ENTRIES, track=True)
+
+    def publish_metrics(self):
+        for metrics in (self.stats, self.facts.stats):
+            for key, value in metrics.items():
+                count(key, value)
+            metrics.clear()
+        count("text_workers", self.workers)
+        count("text_memory_budget_bytes", self.resources.memory_bytes)
+        count("body_cache_peak_bytes", self.peak_bytes)
+        count("fact_cache_peak_bytes", self.facts.peak_bytes)
 
     def get_pair(self, session, snapshot, left_id, right_id):
-        ids = (left_id, right_id)
-        known = {}
-        for paragraph_id in ids:
-            if paragraph_id in self.bodies:
-                known[paragraph_id] = self.bodies[paragraph_id]
-                self.bodies.move_to_end(paragraph_id)
-        known.update(self.load(session, snapshot, set(ids) - known.keys()))
-        return known[left_id], known[right_id]
+        left = self.bodies.get(left_id)
+        right = self.bodies.get(right_id)
+        if left is not None:
+            self.bodies.move_to_end(left_id)
+        if right is not None:
+            self.bodies.move_to_end(right_id)
+        if left is not None and right is not None:
+            self.stats["body_cache_hits"] += 2
+            return left, right
+        missing = set()
+        if left is None:
+            missing.add(left_id)
+        if right is None:
+            missing.add(right_id)
+        self.stats["body_cache_hits"] += int(left is not None) + int(right is not None)
+        self.stats["body_cache_misses"] += len(missing)
+        loaded = self.load(session, snapshot, missing)
+        return left if left is not None else loaded[left_id], right if right is not None else loaded[right_id]
 
-    @timed("body_read", "读取正文快照")
     def load(self, session, snapshot, missing, *, max_chars=None):
         if not missing:
             return {}
-        content = func.coalesce(snapshot.data["content"].as_string(), "")
-        query = select(snapshot.paragraph_id, content, snapshot.data["title"].as_string()).where(snapshot.paragraph_id.in_(missing))
-        if max_chars is not None:
-            query = query.where(func.length(content) <= max_chars)
-        loaded = {}
-        for paragraph_id, raw_body, title in session.execute(query):
-            loaded[paragraph_id] = self.remember(paragraph_id, raw_body, title)
-        return loaded
+        with measure("body_read", "读取正文快照"):
+            content = func.coalesce(snapshot.data["content"].as_string(), "")
+            query = select(snapshot.paragraph_id, content, snapshot.data["title"].as_string()).where(snapshot.paragraph_id.in_(missing))
+            if max_chars is not None:
+                query = query.where(func.length(content) <= max_chars)
+            self.stats["body_read_queries"] += 1
+            loaded = {paragraph_id: self.remember(paragraph_id, raw_body, title)
+                      for paragraph_id, raw_body, title in session.execute(query)}
+            self.stats["body_rows_read"] += len(loaded)
+            return loaded
 
     def remember(self, paragraph_id, raw_body, title):
         known = self.bodies.get(paragraph_id)
@@ -102,18 +163,38 @@ class BodyCache:
         with measure("prepare_body", "规范化并缓存段落"):
             entry = (normalize_body(raw_body), title or "")
             size = body_size(entry)
-            if size <= CACHE_BYTES:
-                while len(self.bodies) >= CACHE_ENTRIES or self.bytes + size > CACHE_BYTES:
+            if size <= self.cache_bytes:
+                while len(self.bodies) >= CACHE_ENTRIES or self.bytes + size > self.cache_bytes:
                     _, previous = self.bodies.popitem(last=False)
                     self.bytes -= body_size(previous)
+                    self.stats["body_cache_evictions"] += 1
                 self.bodies[paragraph_id] = entry
                 self.bytes += size
+                self.peak_bytes = max(self.peak_bytes, self.bytes)
             count("preparations")
         return entry
 
 
 def body_size(entry):
     return getsizeof(entry) + sum(map(getsizeof, entry))
+
+
+def compare_cached(cached, left, right, conflict_only):
+    if sum(len(text) for text in (*left, *right)) <= COMPARE_CACHE_CHARS:
+        return cached(left, right, conflict_only=conflict_only)
+    return classify(left, right, conflict_only=conflict_only)
+
+
+def initialize_text_worker(cache_bytes):
+    global worker_facts, worker_classify_cached
+    worker_facts = FactCache(cache_bytes, CACHE_ENTRIES)
+    worker_classify_cached = lru_cache(maxsize=1024)(classify)
+
+
+def compare_worker(task):
+    left, right, conflict_only = task
+    with use_fact_cache(worker_facts):
+        return compare_cached(worker_classify_cached, left, right, conflict_only)
 
 
 def classify(left, right, *, conflict_only=False):
@@ -139,50 +220,69 @@ def classify(left, right, *, conflict_only=False):
     return result, group, score
 
 
+@timed("supplement_pair_read", "批量查询已有候选对")
+def existing_supplement_pairs(session, run_id, pair, matches):
+    keys = sorted({
+        key for anchor, (_, candidates) in matches.items() for candidate in candidates
+        for key in ((anchor, candidate), (candidate, anchor))
+    })
+    if not keys:
+        return {}
+    left, right = zip(*keys)
+    inputs = func.unnest(
+        bindparam("anchors_left", type_=ARRAY(String)), bindparam("anchors_right", type_=ARRAY(String)),
+    ).table_valued("left_id", "right_id").render_derived()
+    query = select(pair.left_id, pair.right_id, pair.id, pair.conflict_only).join(
+        inputs, (pair.left_id == inputs.c.left_id) & (pair.right_id == inputs.c.right_id),
+    ).where(pair.run_id == run_id)
+    return {(a, b): (pair_id, conflict_only) for a, b, pair_id, conflict_only in session.execute(
+        query, {"anchors_left": list(left), "anchors_right": list(right)},
+    )}
+
+
 @timed("supplement_compare", "核对补查候选")
-def discover_anchor(session, job, models, cache, paragraph_id, candidates, exact):
-    if exact is not None:
-        candidates.add(exact)
-    if not candidates:
-        return
+def discover_anchor(session, job, models, cache, paragraph_id, candidates, exact, existing_pairs):
     pair = models.Pair
-    existing = {}
-    for own, peer in ((pair.left_id, pair.right_id), (pair.right_id, pair.left_id)):
-        for target, pair_id, conflict_only in session.execute(
-            select(peer, pair.id, pair.conflict_only).where(own == paragraph_id, peer.in_(candidates))
-        ):
-            existing[target] = (pair_id, conflict_only)
-    candidates -= {target for target, (_, conflict_only) in existing.items() if not conflict_only}
-    if not candidates:
-        return
-    cache.load(session, models.ParagraphSnapshot, candidates - cache.bodies.keys(), max_chars=PREFETCH_MAX_CHARS)
-    refs = dict(session.execute(select(ScanParagraphRef.paragraph_id, ScanParagraphRef.review_status)
-        .where(ScanParagraphRef.run_id == job.run_id,
-               ScanParagraphRef.paragraph_id.in_(candidates | {paragraph_id}))).all())
+    pending = {}
+    for candidate in candidates:
+        existing = existing_pairs.get((candidate, paragraph_id)) or existing_pairs.get((paragraph_id, candidate))
+        if existing is None or existing[1]:
+            pending[candidate] = existing
+    cache.load(session, models.ParagraphSnapshot, pending.keys() - cache.bodies.keys(), max_chars=PREFETCH_MAX_CHARS)
     rows = []
-    for candidate in sorted(candidates):
+    for candidate, existing in sorted(pending.items()):
         left, right = sorted((paragraph_id, candidate))
         result, group, score = cache.compare(*cache.get_pair(session, models.ParagraphSnapshot, left, right),
                                              conflict_only=False)
         if group == "other" or (result["kind"] == "exact" and candidate != exact):
             continue
-        if candidate in existing:
+        if existing is not None:
             with measure("supplement_write", "保存补查结果"):
-                session.execute(pair.__table__.update().where(pair.id == existing[candidate][0]).values(
+                session.execute(pair.__table__.update().where(pair.id == existing[0]).values(
                     text_group=group, text_score=score, text_rank=RANKS[result["kind"]], text_comparison=result,
                 ))
             continue
-        statuses = {refs.get(left), refs.get(right)}
-        status = "resolved" if "resolved" in statuses else "source_changed" if "source_changed" in statuses else "pending"
         rows.append({
             "id": f"{job.run_id}:{uid()}", "run_id": job.run_id, "left_id": left, "right_id": right,
             "text_group": group, "text_score": score, "text_rank": RANKS[result["kind"]],
-            "text_comparison": result, "status": status,
+            "text_comparison": result,
         })
     if rows:
+        referenced = {pid for row in rows for pid in (row["left_id"], row["right_id"])}
+        with measure("supplement_review_read", "读取待新增候选的审核状态"):
+            refs = dict(session.execute(select(ScanParagraphRef.paragraph_id, ScanParagraphRef.review_status)
+                .where(ScanParagraphRef.run_id == job.run_id, ScanParagraphRef.paragraph_id.in_(referenced))).all())
+        for row in rows:
+            statuses = {refs.get(row["left_id"]), refs.get(row["right_id"])}
+            row["status"] = "resolved" if "resolved" in statuses else (
+                "source_changed" if "source_changed" in statuses else "pending"
+            )
         with measure("supplement_write", "保存补查结果"):
-            session.execute(insert(pair.__table__).on_conflict_do_nothing(
-                index_elements=["run_id", "left_id", "right_id"]), rows)
+            inserted = session.execute(insert(pair.__table__).on_conflict_do_nothing(
+                index_elements=["run_id", "left_id", "right_id"],
+            ).returning(pair.left_id, pair.right_id, pair.id), rows)
+            # A subsequent anchor in this transaction must see the new pair.
+            existing_pairs.update({(left, right): (pair_id, False) for left, right, pair_id in inserted})
 
 
 def discovery_batch(session, job, models, cache, stopped):
@@ -192,7 +292,7 @@ def discovery_batch(session, job, models, cache, stopped):
     fuzzy = config.get("text_search", False)
     exclude = config.get("exclude_same_document", False)
     term = models.terms
-    batch_size = DISCOVERY_BATCH_SIZE if fuzzy else HASH_BATCH_SIZE
+    batch_size = (INDEX_BATCH_SIZE if indexing else DISCOVERY_BATCH_SIZE) if fuzzy else HASH_BATCH_SIZE
     records = {}
     stored_keys = defaultdict(dict)
     documents = {}
@@ -214,6 +314,8 @@ def discovery_batch(session, job, models, cache, stopped):
                     select(snapshot.paragraph_id, *body_columns)
                     .where(snapshot.paragraph_id.in_(ids), func.length(func.coalesce(content, "")) <= PREFETCH_MAX_CHARS)
                 )}
+                cache.stats["body_read_queries"] += 1
+                cache.stats["body_rows_read"] += len(records)
             else:
                 # These are the exact keys written during indexing, including
                 # after a restart. No second hash, fact parse or trigram pass.
@@ -224,6 +326,20 @@ def discovery_batch(session, job, models, cache, stopped):
                     stored_keys[pid][key] = variant
                     documents[pid] = doc
     deadline = time.monotonic() + BATCH_SECONDS
+    if not indexing:
+        if fuzzy:
+            lookups = []
+            for paragraph_id, keys in stored_keys.items():
+                digest = next(key for key in keys if key.startswith("e"))
+                del keys[digest]
+                lookups.append((paragraph_id, documents[paragraph_id], digest, keys))
+            matches = lexical_candidates(session, term, lookups, exclude, cache.gram_popularity)
+        else:
+            matches = {pid: (peer, set()) for pid, peer in anchors if peer is not None}
+        for exact, candidates in matches.values():
+            if exact is not None:
+                candidates.add(exact)
+        existing_pairs = existing_supplement_pairs(session, job.run_id, models.Pair, matches)
     postings = []
     processed = 0
     for paragraph_id, exact_candidate in anchors:
@@ -234,23 +350,18 @@ def discovery_batch(session, job, models, cache, stopped):
             if record is None:
                 with measure("lookup_read", "读取段落与已有特征"):
                     record = session.execute(select(*body_columns).where(snapshot.paragraph_id == paragraph_id)).one()
+                    cache.stats["body_read_queries"] += 1
+                    cache.stats["body_rows_read"] += 1
             raw, title, document_id = record
             body, title = cache.remember(paragraph_id, raw, title)
             postings.extend(
                 {"term": key, "variant": value, "paragraph_id": paragraph_id, "document_id": document_id}
                 for key, value in search_keys(body, title, fuzzy=fuzzy).items()
             )
-        elif fuzzy:
-            keys = stored_keys.get(paragraph_id)
-            if keys:
-                digest = next(key for key in keys if key.startswith("e"))
-                del keys[digest]
-                document_id = documents[paragraph_id]
-                exact_candidate = session.scalar(select(exact_lookup(term, digest, paragraph_id, document_id, exclude)))
-                candidates = set(lexical_candidates(session, term, keys, paragraph_id, document_id, exclude))
-                discover_anchor(session, job, models, cache, paragraph_id, candidates, exact_candidate)
-        elif exact_candidate is not None:
-            discover_anchor(session, job, models, cache, paragraph_id, set(), exact_candidate)
+        elif paragraph_id in matches:
+            exact_candidate, candidates = matches[paragraph_id]
+            if candidates:
+                discover_anchor(session, job, models, cache, paragraph_id, candidates, exact_candidate, existing_pairs)
         job.paragraph_cursor = paragraph_id
         job.paragraphs_processed += 1
         processed += 1
@@ -267,11 +378,33 @@ def discovery_batch(session, job, models, cache, stopped):
             # Populate statistics before probing a newly filled inverted index.
             with measure("index_write", "写入正文索引"):
                 _term_command(session, "ANALYZE", models.terms.name)
+            publish_exact_groups(session, models.terms)
             job.phase, job.paragraph_cursor, job.paragraphs_processed = "discover", "", 0
         else:
             with measure("index_cleanup", "释放临时正文索引"):
                 _term_command(session, "TRUNCATE TABLE", models.terms.name)
             job.phase = "vector"
+
+
+@timed("exact_groups", "统计完全相同正文的候选规模")
+def publish_exact_groups(session, table):
+    sizes = (select(func.count().label("size")).where(exact_terms(table))
+             .group_by(table.c.term).having(func.count() > 1).subquery())
+    try:
+        with session.begin_nested():
+            groups, paragraphs, twice_pairs, largest = session.execute(select(
+                func.count(),
+                func.coalesce(func.sum(sizes.c.size), 0),
+                func.coalesce(func.sum(sizes.c.size * (sizes.c.size - 1)), 0),
+                func.coalesce(func.max(sizes.c.size), 0),
+            )).one()
+    except SQLAlchemyError:
+        count("exact_group_stats_failed")
+        return
+    count("exact_duplicate_groups", groups)
+    count("exact_duplicate_paragraphs", int(paragraphs))
+    count("exact_duplicate_possible_pairs", int(twice_pairs) // 2)
+    count("exact_duplicate_largest_group", largest)
 
 
 def _term_command(session, command, table):
@@ -297,7 +430,16 @@ def refine_batch(session, job, models, cache, stopped):
     cache.load(session, models.ParagraphSnapshot, paragraph_ids - cache.bodies.keys(),
                max_chars=PREFETCH_MAX_CHARS)
     updates = []
+    parallel_ids = []
+    parallel_tasks = []
     scanned = 0
+
+    def save_result(pair_id, conflict_only, compared):
+        result, group, score = compared
+        if not conflict_only or group == "conflict":
+            updates.append({"pair_id": pair_id, "rank": RANKS[result["kind"]], "comparison": result,
+                            "group": group, "score": score})
+
     for pair_id, left_id, right_id, conflict_only, supplemented in candidates:
         if stopped.is_set():
             break
@@ -306,14 +448,27 @@ def refine_batch(session, job, models, cache, stopped):
         if conflict_only and supplemented is not None:
             continue
         left, right = cache.get_pair(session, models.ParagraphSnapshot, left_id, right_id)
-        result, group, score = cache.compare(left, right, conflict_only=conflict_only)
-        if not conflict_only or group == "conflict":
-            updates.append({"pair_id": pair_id, "rank": RANKS[result["kind"]], "comparison": result,
-                            "group": group, "score": score})
+        if (cache.workers > 1 and left[0] != right[0]
+                and max(len(left[0]), len(right[0]), len(left[1]), len(right[1])) <= PREFETCH_MAX_CHARS):
+            parallel_ids.append(pair_id)
+            parallel_tasks.append((left, right, conflict_only))
+        else:
+            save_result(pair_id, conflict_only, cache.compare(left, right, conflict_only=conflict_only))
         if time.monotonic() >= deadline:
             break
+    if parallel_tasks:
+        for pair_id, (_, _, conflict_only), result in zip(
+            parallel_ids, parallel_tasks, cache.compare_batch(parallel_tasks), strict=True,
+        ):
+            save_result(pair_id, conflict_only, result)
     if updates:
         write_comparisons(session, pair.__table__, updates)
+        count("vector_write_batches")
+        for group, amount in Counter(row["group"] for row in updates).items():
+            count(f"vector_result_{group}", amount)
+        count("vector_exact_results", sum(row["comparison"]["kind"] == "exact" for row in updates))
+    if scanned < len(candidates) and not stopped.is_set():
+        count("vector_batches_limited_by_time")
     count("refined_pairs", scanned)
     count("saved_vector_pairs", len(updates))
     job.processed += scanned
@@ -323,20 +478,25 @@ def refine_batch(session, job, models, cache, stopped):
 @timed("comparison_write", "批量保存正文结果")
 def write_comparisons(session, table, updates):
     if session.get_bind().dialect.name != "postgresql":
-        session.execute(table.update().where(table.c.id == bindparam("pair_id")).values(
-            text_rank=bindparam("rank"), text_comparison=bindparam("comparison"),
-            text_group=bindparam("group"), text_score=bindparam("score"),
-        ), updates)
+        with measure("update", "执行正文结果批量更新"):
+            session.execute(table.update().where(table.c.id == bindparam("pair_id")).values(
+                text_rank=bindparam("rank"), text_comparison=bindparam("comparison"),
+                text_group=bindparam("group"), text_score=bindparam("score"),
+            ), updates)
         return
     # Send one bounded batch and use the primary key to apply it in PostgreSQL.
-    rows = func.json_to_recordset(bindparam("updates", type_=JSON)).table_valued(
+    with measure("serialize", "序列化正文结果 JSON"):
+        payload = json.dumps(updates, ensure_ascii=False, separators=(",", ":"))
+        count("vector_write_json_bytes", len(payload.encode("utf-8")))
+    rows = func.json_to_recordset(cast(bindparam("updates", type_=Text), JSON)).table_valued(
         column("pair_id", String), column("rank", Integer), column("group", String),
         column("score", Float), column("comparison", JSON),
     ).render_derived(with_types=True)
-    session.execute(table.update().where(table.c.id == rows.c.pair_id).values(
-        text_rank=rows.c.rank, text_comparison=rows.c.comparison,
-        text_group=rows.c.group, text_score=rows.c.score,
-    ), {"updates": updates})
+    with measure("update", "发送批次并执行 PostgreSQL 正文更新"):
+        session.execute(table.update().where(table.c.id == rows.c.pair_id).values(
+            text_rank=rows.c.rank, text_comparison=rows.c.comparison,
+            text_group=rows.c.group, text_score=rows.c.score,
+        ), {"updates": payload})
 
 
 def finish_stage(run, job, state):
@@ -368,7 +528,11 @@ def accumulate_timing(previous, batch):
         total["max_seconds"] = max(total["max_seconds"], row["max_seconds"])
     counters = dict(previous.get("counters", {}))
     for key, value in batch["counters"].items():
-        counters[key] = counters.get(key, 0) + value
+        if key in {"body_cache_peak_bytes", "fact_cache_peak_bytes", "exact_duplicate_largest_group",
+                   "text_workers", "text_memory_budget_bytes"}:
+            counters[key] = max(counters.get(key, 0), value)
+        else:
+            counters[key] = counters.get(key, 0) + value
     return {
         "elapsed_seconds": previous.get("elapsed_seconds", 0) + batch["elapsed_seconds"],
         "unmeasured_seconds": previous.get("unmeasured_seconds", 0) + batch["unmeasured_seconds"],
@@ -418,12 +582,14 @@ def process_next(cache, stopped):
                     phase = job.phase
                     with measure(phase, TEXT_PHASE_LABELS[phase]):
                         cache.select_run(job.run_id)
-                        if phase in {"index", "discover"}:
-                            discovery_batch(session, job, models, cache, stopped)
-                        else:
-                            refine_batch(session, job, models, cache, stopped)
-                            if job.state == "succeeded":
-                                finish_stage(run, job, "succeeded")
+                        with use_fact_cache(cache.facts):
+                            if phase in {"index", "discover"}:
+                                discovery_batch(session, job, models, cache, stopped)
+                            else:
+                                refine_batch(session, job, models, cache, stopped)
+                                if job.state == "succeeded":
+                                    finish_stage(run, job, "succeeded")
+                        cache.publish_metrics()
             except Exception as exc:
                 log.warning("正文检测批次失败 run_id=%s phase=%s (%s)", run_id, job.phase, type(exc).__name__)
                 job.error = "正文检测中断，可从上次进度重试"

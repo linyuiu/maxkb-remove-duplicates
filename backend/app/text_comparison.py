@@ -4,13 +4,14 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 import re
 
-from .profiling import measure, timed
+from .profiling import count, measure, timed
 
 BODY_EDGE_WHITESPACE = " \t\r\n\f\v"
 MAX_ALIGN_CHARS = 16_384
 MAX_CLAUSES = 256
 MAX_CLAUSE_CHARS = 512
 MAX_DIFF_WORK = 300_000
+MAX_CACHED_DIFF_CHARS = 128
 MAX_EVIDENCE = 4
 EVIDENCE_CHARS = 100
 NEAR_COVERAGE = 0.85
@@ -81,6 +82,13 @@ def common_edges(left, right):
     return prefix, suffix
 
 
+@lru_cache(maxsize=8192)
+def short_diff(left, right):
+    matcher = SequenceMatcher(None, left, right, autojunk=False)
+    blocks = matcher.get_matching_blocks()
+    return sum(block.size for block in blocks), tuple(matcher.get_opcodes())
+
+
 @timed("body_compare", "正文一致、包含与重合判断")
 def compare_bodies(left, right):
     """Compare normalized bodies, with comparison coverage for each side."""
@@ -109,6 +117,10 @@ def compare_bodies(left, right):
 
     if max(len(left), len(right)) > MAX_ALIGN_CHARS:
         return {"kind": "review", "reason": "limit"}
+    # Shadow metric: the bound excludes "near", but still permits difference/review.
+    below_near_length_bound = min(len(left), len(right)) * 20 < max(len(left), len(right)) * 17
+    if below_near_length_bound:
+        count("near_length_bound_candidates")
     with measure("clause_align", "分句对齐"):
         left_clauses = split_body(left)
         right_clauses = split_body(right)
@@ -149,20 +161,25 @@ def compare_bodies(left, right):
             # With one empty side, there is no shared middle and the change
             # has one known span. Avoid allocating a character matcher.
             diff = None
+            opcodes = None
             shared_middle = 0
             if a_middle and b_middle:
                 with measure("char_align", "变化片段字符对齐"):
-                    diff = SequenceMatcher(None, a_middle, b_middle, autojunk=False)
-                    shared_middle = sum(block.size for block in diff.get_matching_blocks())
+                    if len(a_middle) + len(b_middle) <= MAX_CACHED_DIFF_CHARS:
+                        shared_middle, opcodes = short_diff(a_middle, b_middle)
+                    else:
+                        diff = SequenceMatcher(None, a_middle, b_middle, autojunk=False)
+                        shared_middle = sum(block.size for block in diff.get_matching_blocks())
             common += shared_middle
             same = prefix + suffix + shared_middle
             important = 2 * same >= 0.55 * (len(a) + len(b)) and key_terms(a) != key_terms(b)
             found = critical if important else changes
             if len(found) >= MAX_EVIDENCE or (not a_middle and not b_middle):
                 continue
-            with measure("diff_evidence", "生成差异定位"):
-                opcodes = (diff.get_opcodes() if diff is not None else
-                           [("replace", 0, len(a_middle), 0, len(b_middle))])
+            if opcodes is None:
+                with measure("diff_evidence", "生成差异定位"):
+                    opcodes = (diff.get_opcodes() if diff is not None else
+                               [("replace", 0, len(a_middle), 0, len(b_middle))])
             for op, a_start, a_end, b_start, b_end in opcodes:
                 if op == "equal" or len(found) >= MAX_EVIDENCE:
                     continue
@@ -184,6 +201,8 @@ def compare_bodies(left, right):
         kind = "near"
     else:
         kind = "local"
+        if below_near_length_bound:
+            count("near_length_bound_local")
     return {
         "kind": kind,
         "reason": "limit" if limited else None,

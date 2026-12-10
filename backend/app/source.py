@@ -2,14 +2,14 @@ import json
 import math
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from uuid import UUID
 import psycopg
 from psycopg.errors import InsufficientPrivilege, UndefinedColumn, UndefinedTable
 from psycopg.rows import dict_row
 from psycopg.pq import TransactionStatus
 from .security import decrypt, content_hash
-from .profiling import measure
+from .profiling import count, current, measure
 
 
 def validated_ids(values):
@@ -224,26 +224,49 @@ def snapshot_rows(conn, query, params, columns, types, read_timeout=120):
     conn.execute("SELECT set_config('statement_timeout','0',true)")
     deadline = _ReadDeadline(conn, read_timeout)
     deadline.thread.start()
+    track_vector = columns is VECTOR_SNAPSHOT_COLUMNS and current() is not None
+    vector_rows = vector_bytes = read_cpu_ns = 0
     try:
-        with conn.cursor() as cursor:
-            deadline.resume()
-            with cursor.copy(f"COPY ({query}) TO STDOUT (FORMAT BINARY)", params) as stream:
+        with conn.cursor() as cursor, ExitStack() as copy_context:
+            with measure("copy_start", "启动源库二进制 COPY"):
+                deadline.resume()
+                stream = copy_context.enter_context(
+                    cursor.copy(f"COPY ({query}) TO STDOUT (FORMAT BINARY)", params)
+                )
                 deadline.pause()
                 stream.set_types(types)
-                while True:
-                    deadline.resume()
-                    values = stream.read_row()
-                    deadline.pause()
-                    if values is None:
-                        break
-                    # No fetchmany() list: one bounded COPY record is decoded.
-                    yield dict(zip(columns, values, strict=True))
-                    del values
+            first = True
+            while True:
+                deadline.resume()
+                with (measure("copy_first_row", "等待并解码首条 COPY 记录") if first else
+                      measure("copy_read_row", "接收并解码后续 COPY 记录")):
+                    if track_vector:
+                        started = time.thread_time_ns()
+                        values = stream.read_row()
+                        read_cpu_ns += time.thread_time_ns() - started
+                    else:
+                        values = stream.read_row()
+                deadline.pause()
+                if values is None:
+                    break
+                first = False
+                if track_vector:
+                    vector_rows += 1
+                    vector_bytes += len(values[1] or b"")
+                    if vector_rows % 1024 == 0:
+                        count("vector_copy_payload_bytes", vector_bytes)
+                        count("vector_copy_read_cpu_ns", read_cpu_ns)
+                        vector_bytes = read_cpu_ns = 0
+                yield dict(zip(columns, values, strict=True))
+                del values
     except Exception as exc:
         if deadline.expired:
             raise TimeoutError(f"读取源快照连续 {read_timeout:g} 秒未返回数据") from exc
         raise
     finally:
+        if track_vector:
+            count("vector_copy_payload_bytes", vector_bytes)
+            count("vector_copy_read_cpu_ns", read_cpu_ns)
         deadline.close()
         if conn.info.transaction_status == TransactionStatus.INTRANS:
             conn.execute("SELECT set_config('statement_timeout',%s,true)", (timeout,))

@@ -4,7 +4,7 @@ from hashlib import blake2b, sha256
 import heapq
 import re
 
-from sqlalchemy import String, bindparam, case, func, or_, select, true, union_all
+from sqlalchemy import JSON, String, bindparam, case, column, func, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from .profiling import timed
@@ -13,6 +13,7 @@ from .text_facts import MAX_TEXT, normalized, prepared_facts
 KEY_LIMIT = 64
 FACT_LIMIT = 48
 POSTING_LIMIT = 48
+POPULARITY_CACHE_SIZE = 65_536
 CANDIDATE_LIMIT = 12
 NON_TEXT = re.compile(r"[^\w]+", re.UNICODE)
 
@@ -61,37 +62,60 @@ def exact_lookup(table, key, paragraph_id, document_id, exclude_same_document):
     return query.where(peer.paragraph_id < paragraph_id).order_by(peer.paragraph_id).limit(1).scalar_subquery()
 
 
+def reject_common_grams(session, term, anchors, popularity):
+    grams = {key for _, _, _, keys in anchors for key, variant in keys.items() if not variant}
+    unknown = grams - popularity.keys()
+    if unknown:
+        # Test only for a 49th posting using the (term, paragraph_id) index.
+        grams_to_check = func.unnest(bindparam("grams", type_=ARRAY(String))).column_valued("gram")
+        over_limit = select(term.paragraph_id).where(term.term == grams_to_check).offset(POSTING_LIMIT).limit(1).exists()
+        results = session.execute(select(grams_to_check, over_limit), {"grams": sorted(unknown)})
+        popularity.update((key, is_common) for key, is_common in results)
+    common = {key for key in grams if popularity[key]}
+    for key in grams:
+        popularity.move_to_end(key)
+    while len(popularity) > POPULARITY_CACHE_SIZE:
+        popularity.popitem(last=False)
+    return common
+
+
 @timed("lexical_lookup", "检索字面与条款候选")
-def lexical_candidates(session, term, keys, paragraph_id, document_id, exclude_same_document):
-    if not keys:
-        return []
-    term = term.c
-    # Batch bounded index probes in one round trip and ignore common character grams.
-    tokens = func.unnest(
-        bindparam("keys", type_=ARRAY(String)), bindparam("variants", type_=ARRAY(String)),
-    ).table_valued("key", "variant").render_derived()
+def lexical_candidates(session, term, anchors, exclude_same_document, popularity):
+    if not anchors:
+        return {}
+    table = term
+    term = table.c
+    common = reject_common_grams(session, term, anchors, popularity)
+    inputs = []
+    for paragraph_id, document_id, digest, keys in anchors:
+        keys = {key: variant for key, variant in keys.items() if key not in common}
+        inputs.append(dict(paragraph_id=paragraph_id, document_id=document_id, digest=digest,
+                           keys=list(keys), variants=list(keys.values())))
+    batch = func.json_to_recordset(bindparam("anchors", type_=JSON)).table_valued(
+        column("paragraph_id", String), column("document_id", String), column("digest", String),
+        column("keys", ARRAY(String)), column("variants", ARRAY(String)),
+    ).render_derived(with_types=True)
+    tokens = func.unnest(batch.c["keys"], batch.c.variants).table_valued("key", "variant").render_derived()
     hits = select(term.paragraph_id, term.document_id).where(term.term == tokens.c.key).correlate(tokens)
-    # For facts, skip the current value via explicit index ranges, including for
-    # large repeated groups. Opposing values outrank matching character grams.
-    gram_hits = hits.where(tokens.c.variant == "").order_by(term.paragraph_id).limit(POSTING_LIMIT + 1)
+    gram_hits = hits.where(tokens.c.variant == "").limit(POSTING_LIMIT)
+    # Keep the value ranges and limits before same-document filtering.
     fact_hits = [
         hits.where(tokens.c.variant != "", comparison).order_by(term.variant, term.paragraph_id)
         .limit(CANDIDATE_LIMIT)
         for comparison in (term.variant < tokens.c.variant, term.variant > tokens.c.variant)
     ]
     postings = union_all(gram_hits, *fact_hits).lateral()
-    counted = select(
-        tokens.c.key.label("term"), postings.c.paragraph_id, postings.c.document_id,
-        func.count().over(partition_by=tokens.c.key).label("frequency"),
-    ).select_from(tokens.join(postings, true())).subquery()
-    fact_hit = func.max(case((counted.c.term.startswith("f"), 1), else_=0))
-    matches = select(counted.c.paragraph_id).where(
-        or_(counted.c.frequency <= POSTING_LIMIT, counted.c.term.startswith("f")),
-        counted.c.paragraph_id != paragraph_id,
+    fact_hit = func.max(case((tokens.c.key.startswith("f"), 1), else_=0))
+    matches = select(postings.c.paragraph_id).select_from(tokens.join(postings, true())).where(
+        postings.c.paragraph_id != batch.c.paragraph_id,
     )
     if exclude_same_document:
-        matches = matches.where(counted.c.document_id != document_id)
-    return session.scalars(matches.group_by(counted.c.paragraph_id)
-                           .having(or_(fact_hit == 1, func.count() >= 2))
-                           .order_by(fact_hit.desc(), func.count().desc(), counted.c.paragraph_id)
-                           .limit(CANDIDATE_LIMIT), {"keys": list(keys), "variants": list(keys.values())}).all()
+        matches = matches.where(postings.c.document_id != batch.c.document_id)
+    matches = matches.group_by(postings.c.paragraph_id).having(or_(fact_hit == 1, func.count() >= 2))
+    matches = matches.order_by(fact_hit.desc(), func.count().desc(), postings.c.paragraph_id)
+    exact = exact_lookup(table, batch.c.digest, batch.c.paragraph_id, batch.c.document_id, exclude_same_document)
+    peers = matches.correlate(batch).limit(CANDIDATE_LIMIT).subquery()
+    candidates = select(func.array_agg(peers.c.paragraph_id)).correlate(batch).scalar_subquery()
+    query = select(batch.c.paragraph_id, exact, candidates)
+    return {pid: (exact_peer, set(peers or ()))
+            for pid, exact_peer, peers in session.execute(query, {"anchors": inputs})}

@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
 import math
 import os
 from pathlib import Path
@@ -284,21 +285,25 @@ def matching_size(roots, neighbors, check):
 
 LOCAL_CONFLICT_LIMIT = 12
 LOCAL_CONFLICT_BATCH = 200
+# Very dense individual pairs can still use the disk-backed matcher.
+COVERAGE_EDGE_LIMIT = 262_144
 
 
-def coverage_match(db, short_key, long_key, score, matched, short_count, long_count):
-    short_id, long_id = db.execute(
-        "SELECT a.source_id,b.source_id FROM groups a,groups b WHERE a.id=? AND b.id=?", (short_key, long_key)
-    ).fetchone()
+def coverage_match(db, source_id, embedding_id, short_key, long_key, score, matched,
+                   short_count, long_count, best_edge=None):
+    short_id, long_id = source_id(short_key), source_id(long_key)
     # Ties follow the same canonical embedding-ID order as the matrix path.
     reverse = short_id > long_id
-    score_order = "b.embedding_id,a.embedding_id" if reverse else "a.embedding_id,b.embedding_id"
-    short_e, long_e = db.execute(f"""
-        SELECT a.embedding_id,b.embedding_id FROM coverage_edges e
-        JOIN chunks a ON a.ordinal=e.short_chunk JOIN chunks b ON b.ordinal=e.long_chunk
-        WHERE e.short_key=? AND e.long_key=? AND e.score=?
-        ORDER BY {score_order} LIMIT 1
-    """, (short_key, long_key, score)).fetchone()
+    if best_edge is not None:
+        short_e, long_e = map(embedding_id, best_edge)
+    else:
+        score_order = "b.embedding_id,a.embedding_id" if reverse else "a.embedding_id,b.embedding_id"
+        short_e, long_e = db.execute(f"""
+            SELECT a.embedding_id,b.embedding_id FROM coverage_edges e
+            JOIN chunks a ON a.ordinal=e.short_chunk JOIN chunks b ON b.ordinal=e.long_chunk
+            WHERE e.short_key=? AND e.long_key=? AND e.score=?
+            ORDER BY {score_order} LIMIT 1
+        """, (short_key, long_key, score)).fetchone()
     if reverse:
         short_id, long_id = long_id, short_id
         short_e, long_e = long_e, short_e
@@ -326,7 +331,55 @@ def keep_local_neighbors(db, pending):
     pending.clear()
 
 
+def disk_matching_size(db, key, check):
+    roots = db.execute("""
+        SELECT DISTINCT short_chunk FROM coverage_edges WHERE short_key=? AND long_key=?
+    """, key)
+
+    def neighbors(chunk):
+        return (row[0] for row in db.execute("""
+            SELECT long_chunk FROM coverage_edges WHERE short_key=? AND long_key=? AND short_chunk=?
+        """, (*key, chunk)))
+
+    return matching_size((row[0] for row in roots), neighbors, check)
+
+
+def read_coverage_edges(db):
+    # Fetching advances the SQLite query. One timing per block keeps profiling
+    # out of the per-edge loop and includes the initial statement execution.
+    with measure("edge_read", "读取 SQLite 覆盖率边"):
+        cursor = db.execute("""
+            SELECT e.short_key,e.long_key,e.short_chunk,e.long_chunk,e.score,a.chunks,b.chunks
+            FROM coverage_edges e
+            CROSS JOIN paragraph_counts a ON a.paragraph_key=e.short_key
+            CROSS JOIN paragraph_counts b ON b.paragraph_key=e.long_key
+            ORDER BY e.short_key,e.long_key,e.short_chunk,e.long_chunk
+        """)
+    try:
+        while True:
+            with measure("edge_read", "读取 SQLite 覆盖率边"):
+                rows = cursor.fetchmany(4096)
+            if not rows:
+                return
+            yield from rows
+    finally:
+        cursor.close()
+
+
+@timed("edge_write", "写入 SQLite 覆盖率边")
+def write_coverage_edges(db, edges):
+    db.executemany("INSERT INTO coverage_edges VALUES (?,?,?,?,?)", edges)
+
+
 def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
+    @lru_cache(maxsize=8192)
+    def source_id(key):
+        return db.execute("SELECT source_id FROM groups WHERE id=?", (key,)).fetchone()[0]
+
+    @lru_cache(maxsize=8192)
+    def embedding_id(ordinal):
+        return db.execute("SELECT embedding_id FROM chunks WHERE ordinal=?", (ordinal,)).fetchone()[0]
+
     if include_local_conflicts:
         db.execute("""
             CREATE TEMP TABLE local_neighbors (
@@ -335,34 +388,50 @@ def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
             ) WITHOUT ROWID
         """)
     pending = []
-    pairs = db.execute("""
-        SELECT e.short_key,e.long_key,max(e.score),a.chunks,b.chunks
-        FROM coverage_edges e
-        JOIN paragraph_counts a ON a.paragraph_key=e.short_key
-        JOIN paragraph_counts b ON b.paragraph_key=e.long_key
-        GROUP BY e.short_key,e.long_key
-    """)
-    for short_key, long_key, score, short_count, long_count in pairs:
+    # Scan the primary key in order and keep only the current paragraph pair in memory.
+    pair_count = edge_count = spilled_pairs = simple_pairs = 0
+    for (short_key, long_key), group in groupby(read_coverage_edges(db), lambda row: row[:2]):
         check()
-        key = (short_key, long_key)
-        roots = db.execute("""
-            SELECT DISTINCT short_chunk FROM coverage_edges WHERE short_key=? AND long_key=?
-        """, key)
-
-        def neighbors(chunk):
-            return (row[0] for row in db.execute("""
-                SELECT long_chunk FROM coverage_edges WHERE short_key=? AND long_key=? AND short_chunk=?
-            """, (*key, chunk)))
-
-        matched = matching_size((row[0] for row in roots), neighbors, check)
+        adjacency = {}
+        score, best_edge = -math.inf, None
+        for size, (_, _, short_chunk, long_chunk, similarity, short_count, long_count) in enumerate(group, 1):
+            if size <= COVERAGE_EDGE_LIMIT:
+                adjacency.setdefault(short_chunk, []).append(long_chunk)
+            elif size == COVERAGE_EDGE_LIMIT + 1:
+                adjacency.clear()
+            if similarity > score:
+                score, best_edge = similarity, (short_chunk, long_chunk)
+            elif similarity == score:
+                best_edge = None
+            if size % 1024 == 0:
+                check()
+        if size > COVERAGE_EDGE_LIMIT:
+            matched = disk_matching_size(db, (short_key, long_key), check)
+            spilled_pairs += 1
+        elif len(adjacency) == 1:
+            matched = 1
+            simple_pairs += 1
+        elif size == 2:
+            first, second = adjacency.values()
+            matched = 1 if first == second else 2
+            simple_pairs += 1
+        else:
+            matched = matching_size(adjacency, adjacency.__getitem__, check)
+        pair_count += 1
+        edge_count += size
         qualifies = (matched >= math.floor(short_count * min_coverage + 0.5) if short_count <= 4
                      else matched / short_count >= min_coverage)
         if qualifies:
-            yield coverage_match(db, short_key, long_key, score, matched, short_count, long_count)
+            yield coverage_match(db, source_id, embedding_id, short_key, long_key, score, matched,
+                                 short_count, long_count, best_edge)
         elif include_local_conflicts:
             pending.extend(((short_key, long_key, score, matched), (long_key, short_key, score, matched)))
             if len(pending) >= LOCAL_CONFLICT_BATCH:
                 keep_local_neighbors(db, pending)
+    count("coverage_pairs", pair_count)
+    count("coverage_edges_streamed", edge_count)
+    count("coverage_spilled_pairs", spilled_pairs)
+    count("coverage_simple_pairs", simple_pairs)
     if include_local_conflicts:
         keep_local_neighbors(db, pending)
         neighbors = db.execute("""
@@ -378,7 +447,8 @@ def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
             check()
             if (a_count, anchor) > (b_count, peer):
                 anchor, peer, a_count, b_count = peer, anchor, b_count, a_count
-            yield coverage_match(db, anchor, peer, score, matched, a_count, b_count) | {"conflict_only": True}
+            yield coverage_match(db, source_id, embedding_id, anchor, peer, score, matched,
+                                 a_count, b_count) | {"conflict_only": True}
         db.execute("DROP TABLE local_neighbors")
 
 
@@ -390,6 +460,7 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
     boundary. BLAS uses one bounded thread pool, never nested Python worker pools.
     """
     completed = 0
+    near_one = 1.0 - 8 * np.finfo(np.float64).eps
     if min_coverage is not None:
         # Chunk edges for multi-chunk paragraph pairs can span many matrix blocks.
         store.db.execute("""
@@ -414,7 +485,7 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                     edges = []
                     for i, row in enumerate(scores):
                         # Normalize tiny endpoint rounding errors (e.g. an exact duplicate).
-                        row[np.abs(row - 1.0) <= 8 * np.finfo(np.float64).eps] = 1.0
+                        row[row >= near_one] = 1.0
                         valid = b.paragraph_keys != a.paragraph_keys[i]
                         if exclude_same_document:
                             valid &= b.document_keys != a.document_keys[i]
@@ -434,7 +505,7 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                                         left_chunk, right_chunk = right_chunk, left_chunk
                                     edges.append((left_key, right_key, left_chunk, right_chunk, score))
                                     if len(edges) >= RESULT_BATCH:
-                                        store.db.executemany("INSERT INTO coverage_edges VALUES (?,?,?,?,?)", edges)
+                                        write_coverage_edges(store.db, edges)
                                         edges.clear()
                                     continue
                             left, right = a.paragraph_ids[i], b.paragraph_ids[j]
@@ -460,7 +531,7 @@ def compare(store, *, threshold, exclude_same_document, block_size, threads,
                         if i % 64 == 0:
                             checkpoint(completed, a_start)
                     if edges:
-                        store.db.executemany("INSERT INTO coverage_edges VALUES (?,?,?,?,?)", edges)
+                        write_coverage_edges(store.db, edges)
                     if pending:
                         consume(list(pending.values()))
                 del row, scores, b, pending

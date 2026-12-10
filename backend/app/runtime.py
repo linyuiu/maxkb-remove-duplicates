@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 from . import scanning, jobs, text_refinement
+from .text_resources import TextResources
 
 log = logging.getLogger(__name__)
 
@@ -62,15 +63,19 @@ class BackgroundRuntime:
             self.stopped.wait(10)
 
     def text_refinement_loop(self):
-        cache = text_refinement.BodyCache()
-        while not self.stopped.is_set():
-            try:
-                if not text_refinement.process_next(cache, self.stopped):
-                    self.refinement_ready.wait(2)
-                    self.refinement_ready.clear()
-            except Exception:
-                log.exception("原文精排队列异常")
-                self.stopped.wait(5)
+        cache = text_refinement.BodyCache(resources=TextResources.detect())
+        try:
+            while not self.stopped.is_set():
+                try:
+                    if not text_refinement.process_next(cache, self.stopped):
+                        cache.close()
+                        self.refinement_ready.wait(2)
+                        self.refinement_ready.clear()
+                except Exception:
+                    log.exception("原文精排队列异常")
+                    self.stopped.wait(5)
+        finally:
+            cache.close()
 
     def stop(self):
         self.stopped.set()

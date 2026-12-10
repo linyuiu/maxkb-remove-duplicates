@@ -212,7 +212,11 @@ def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(
         s.add(models.Pair(left_id="c", right_id="f", similarity=0.99, status="ignored"))
         s.add(ScanTextRefinement(run_id="first", version=1, state="succeeded",
                                  processed=10, cursor_left="stale", cursor_right="stale"))
-        if not fuzzy:
+        if fuzzy:
+            s.flush()
+            s.get(ScanParagraphRef, ("first", "a")).review_status = "source_changed"
+            s.get(ScanParagraphRef, ("first", "b")).review_status = "resolved"
+        else:
             s.add_all([
                 models.Pair(left_id="a", right_id="b", similarity=0.95, conflict_only=True),
                 models.Pair(left_id="c", right_id="d", similarity=0.97, conflict_only=True, status="ignored"),
@@ -244,9 +248,15 @@ def test_text_detection_recovers_pairs_from_snapshots_and_reuses_vector_reviews(
         assert any(row["id"] == "index/search_features" for row in timing["stages"])
         assert not any(row["id"].startswith("discover/search_features") for row in timing["stages"])
         assert timing["counters"]["refined_pairs"] > 0
+        stages = {row["id"]: row for row in timing["stages"]}
+        assert stages["discover/supplement_pair_read"]["calls"] < stages["discover/supplement_compare"]["calls"]
         conflicts = main.pairs("first", s=s, text_view="conflict", hide_single_chunk=True, min_score=0.99)["items"]
         assert [(p["left_id"], p["right_id"], p["similarity"]) for p in conflicts] == [("a", "b", None if fuzzy else 0.95)]
         assert conflicts[0]["text_comparison"]["conflicts"][0]["left_change"] == "10人"
+        if fuzzy:
+            assert conflicts[0]["status"] == "resolved"
+            assert (stages["discover/supplement_compare/supplement_review_read"]["calls"]
+                    < stages["discover/supplement_compare"]["calls"])
         duplicates = main.pairs("first", s=s, text_view="duplicate")["items"]
         positions = {(p["left_id"], p["right_id"]): i for i, p in enumerate(duplicates)}
         assert ("c", "e") not in positions
@@ -290,6 +300,8 @@ def test_existing_result_tables_upgrade_without_losing_pairs(connection):
 
 
 def test_common_clause_retrieval_prioritizes_opposing_values(connection):
+    from collections import OrderedDict
+
     from app.text_candidates import lexical_candidates, search_keys
 
     seed(connection)
@@ -302,9 +314,20 @@ def test_common_clause_retrieval_prioritizes_opposing_values(connection):
             {"term": key, "variant": variant, "paragraph_id": pid, "document_id": pid}
             for pid, keys in ids_and_keys for key, variant in keys.items()
         ])
-    keys = {key: variant for key, variant in same.items() if not key.startswith("e")}
+    def anchor(pid, keys):
+        digest = next(key for key in keys if key.startswith("e"))
+        return (pid, pid, digest, {key: variant for key, variant in keys.items() if key != digest})
+
+    popularity = OrderedDict()
     with Session(connection) as session:
-        assert lexical_candidates(session, terms, keys, "same-00", "same-00", True)[0] == "z-conflict"
+        anchors = [anchor("same-00", same), anchor("z-conflict", different)]
+        results = lexical_candidates(session, terms, anchors, True, popularity)
+        assert results["same-00"] == ("same-01", {"z-conflict"})
+        assert results["z-conflict"][0] is None
+        assert len(results["z-conflict"][1]) == 12
+        assert all(pid.startswith("same-") for pid in results["z-conflict"][1])
+        assert any(popularity.values())
+        assert lexical_candidates(session, terms, anchors, True, popularity) == results
 
 
 def test_historical_results_are_served_without_requeuing_or_advancing_jobs(connection, monkeypatch):

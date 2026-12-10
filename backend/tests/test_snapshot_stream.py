@@ -12,6 +12,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 import pytest
 
+from app.profiling import RunTiming, timed_rows
 from app.source import (
     _ReadDeadline, snapshot_rows, VECTOR_SNAPSHOT_SQL, VECTOR_SNAPSHOT_COLUMNS,
     VECTOR_SNAPSHOT_TYPES, PARAGRAPH_SNAPSHOT_SQL, PARAGRAPH_SNAPSHOT_COLUMNS,
@@ -79,6 +80,26 @@ def test_copy_generator_early_close_restores_timeout_and_closes_context():
         assert next(rows) == {"value": "row"}
     assert conn.position == 1 and conn.closed and not conn.cancelled.is_set()
     assert conn.settings[-1] == ("SELECT set_config('statement_timeout',%s,true)", ("2min",))
+
+
+def test_vector_copy_reports_startup_stream_and_payload_volume():
+    conn = CopyConnection()
+    conn.set_types = lambda _: None
+    rows = [(None, b"1234", None, None, None, None, None, None, None), None]
+    conn.read_row = iter(rows).__next__
+    timing = RunTiming("vector-copy")
+    with timing.activate():
+        result = list(timed_rows(snapshot_rows(
+            conn, "SELECT 'row'", {}, VECTOR_SNAPSHOT_COLUMNS, VECTOR_SNAPSHOT_TYPES,
+        ), "vector_read", "源库读取向量及二进制解码"))
+    assert result[0]["vector"] == b"1234"
+    profile = timing.snapshot()
+    stages = {stage["id"]: stage for stage in profile["stages"]}
+    assert stages["vector_read/copy_start"]["calls"] == 1
+    assert stages["vector_read/copy_first_row"]["calls"] == 1
+    assert stages["vector_read/copy_read_row"]["calls"] == 1
+    assert profile["counters"]["vector_copy_payload_bytes"] == 4
+    assert profile["counters"]["vector_copy_read_cpu_ns"] > 0
 
 
 def test_copy_stalled_read_cancels_and_reports_timeout():
