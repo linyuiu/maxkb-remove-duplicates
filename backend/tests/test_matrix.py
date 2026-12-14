@@ -233,9 +233,11 @@ def test_one_to_one_coverage_disallows_reuse_and_finds_augmenting_paths():
         assert counts == {("a", "b"): 2, ("a", "single"): 1, ("b", "single"): 1, ("c", "single"): 1}
 
 
-def test_local_conflict_candidates_keep_bounded_neighbors_for_both_sides(monkeypatch):
+@pytest.mark.parametrize("heap_limit", [0, 2, 32])
+def test_local_conflict_candidates_keep_bounded_neighbors_for_both_sides(monkeypatch, heap_limit):
     from app import matrix
 
+    monkeypatch.setattr(matrix, "LOCAL_HEAP_ANCHORS", heap_limit)
     monkeypatch.setattr(matrix, "LOCAL_CONFLICT_LIMIT", 1)
     monkeypatch.setattr(matrix, "LOCAL_CONFLICT_BATCH", 2)
     # a/b and c/d share a near-identical chunk. Every cross-group pair
@@ -252,3 +254,29 @@ def test_local_conflict_candidates_keep_bounded_neighbors_for_both_sides(monkeyp
                 consume=rows.extend, checkpoint=lambda *_: None)
         assert {(p["left_id"], p["right_id"]) for p in rows} == {("a", "b"), ("c", "d")}
         assert all(p["conflict_only"] and p["matched_chunks"] == 1 for p in rows)
+
+
+def test_local_neighbor_ties_match_sql_ranking(monkeypatch):
+    from app import matrix
+
+    def run(limit, order=range(18)):
+        monkeypatch.setattr(matrix, "LOCAL_HEAP_ANCHORS", limit)
+        with VectorStore() as store:
+            for i in order:
+                for j in range(4):
+                    # Same best score, varying matched counts and tied peers.
+                    axis = 0 if j == 0 else (1 if j == 1 and i % 2 else 2 + i * 4 + j)
+                    add(store, i * 4 + j, np.eye(74)[axis], f"p{i}")
+            store.prepare_paragraphs()
+            rows = []
+            compare(store, threshold=1, min_coverage=1, include_local_conflicts=True,
+                    exclude_same_document=False, block_size=13, threads=1,
+                    consume=rows.extend, checkpoint=lambda *_: None)
+            return sorted(rows, key=lambda row: (row["left_id"], row["right_id"]))
+
+    expected = run(0)
+    assert expected and run(7) == run(18) == expected
+    for limit in (0, 7, 18):
+        assert run(limit, reversed(range(18))) == expected
+    monkeypatch.setattr(matrix, "coverage_metadata", lambda *_: (None, None))
+    assert run(18, reversed(range(18))) == expected

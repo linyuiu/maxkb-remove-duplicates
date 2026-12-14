@@ -72,7 +72,7 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
         ).scalar()
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-            == "0013"
+            == "0016"
         )
     dsn = "host=127.0.0.1 port=15439 dbname=postgres user=postgres password=postgres sslmode=disable"
     model = str(uuid4())
@@ -367,6 +367,14 @@ def test_snapshot_resume_results_and_text_ledger(monkeypatch,tmp_path):
             assert pair.matched_chunks == 1
             assert sorted((pair.left_chunks, pair.right_chunks)) == [1, 3]
             assert run.comparisons_done == run.comparisons_total == 7
+            assert (run.state, run.phase) == ("running", "text")
+    from threading import Event
+    from app import text_refinement
+
+    cache, stopped = text_refinement.BodyCache(), Event()
+    for _ in range(10):
+        if not text_refinement.process_next(cache, stopped):
+            break
     with db.transaction() as s:
         run = s.get(Run, rid)
         assert run.state == "succeeded" and run.pair_count == 1 and run.processed == 5

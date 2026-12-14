@@ -5,6 +5,7 @@ from functools import lru_cache
 import re
 
 from .profiling import count, measure, timed
+from .text_constraints import OPERATOR_PATTERN
 
 BODY_EDGE_WHITESPACE = " \t\r\n\f\v"
 MAX_ALIGN_CHARS = 16_384
@@ -18,8 +19,9 @@ NEAR_COVERAGE = 0.85
 BOUNDARIES = "。！？!?；;\n"
 CLAUSE_END = re.compile(r"(?<=[。！？!?；;\n])")
 KEY_TERMS = re.compile(
-    r"[+−-]?\d+(?:[.,]\d+)*(?:[ \t]*(?:%|％|小时|分钟|工作日|天|日|个月|月|年|秒|元|米|公斤|克|次|个))?"
+    r"[+−-]?\d+(?:[.,]\d+)*(?:[ \t]*(?:(?i:[kmgt]i?b)|%|％|小时|分钟|工作日|天|日|个月|月|年|秒|元|米|公斤|克|次|个))?"
     r"|[零〇一二两三四五六七八九十百千万亿]+(?:小时|分钟|工作日|天|日|个月|月|年|秒|元|米|公斤|克|次|个)"
+    rf"|{OPERATOR_PATTERN}"
     r"|不再|不得|禁止|无需|不必|不可|不能|不允许|不支持|未满|未|无|不"
     r"|仅限|仅|必须|至少|至多|除非"
 )
@@ -90,7 +92,7 @@ def short_diff(left, right):
 
 
 @timed("body_compare", "正文一致、包含与重合判断")
-def compare_bodies(left, right):
+def compare_bodies(left, right, *, duplicates_only=False):
     """Compare normalized bodies, with comparison coverage for each side."""
     if not left or not right:
         return {"kind": "review", "reason": "empty"}
@@ -117,10 +119,13 @@ def compare_bodies(left, right):
 
     if max(len(left), len(right)) > MAX_ALIGN_CHARS:
         return {"kind": "review", "reason": "limit"}
-    # Shadow metric: the bound excludes "near", but still permits difference/review.
+    # After containment, common characters cannot exceed the shorter length.
     below_near_length_bound = min(len(left), len(right)) * 20 < max(len(left), len(right)) * 17
     if below_near_length_bound:
         count("near_length_bound_candidates")
+        if duplicates_only:
+            count("supplement_alignment_skipped")
+            return None
     with measure("clause_align", "分句对齐"):
         left_clauses = split_body(left)
         right_clauses = split_body(right)
@@ -141,9 +146,10 @@ def compare_bodies(left, right):
             common += sum(map(len, left_clauses[i:j]))
             continue
         if tag != "replace":
-            if len(changes) < MAX_EVIDENCE:
-                changes.append({"left_change": excerpt("".join(left_clauses[i:j])),
-                                "right_change": excerpt("".join(right_clauses[k:m]))})
+            removed, added = "".join(left_clauses[i:j]), "".join(right_clauses[k:m])
+            found = critical if KEY_TERMS.search(removed or added) else changes
+            if len(found) < MAX_EVIDENCE:
+                found.append({"left_change": excerpt(removed), "right_change": excerpt(added)})
             continue
         changed = zip(left_clauses[i:j], right_clauses[k:m]) if j - i == m - k else [
             ("".join(left_clauses[i:j]), "".join(right_clauses[k:m])),

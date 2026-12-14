@@ -1,9 +1,11 @@
 """Exhaustive cosine comparison with bounded arrays and temporary disk snapshots."""
 
+from array import array
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
+import heapq
 import math
 import os
 from pathlib import Path
@@ -285,6 +287,7 @@ def matching_size(roots, neighbors, check):
 
 LOCAL_CONFLICT_LIMIT = 12
 LOCAL_CONFLICT_BATCH = 200
+LOCAL_HEAP_ANCHORS = 32768
 # Very dense individual pairs can still use the disk-backed matcher.
 COVERAGE_EDGE_LIMIT = 262_144
 
@@ -323,8 +326,8 @@ def keep_local_neighbors(db, pending):
         DELETE FROM local_neighbors WHERE (anchor,peer) IN (
             SELECT anchor,peer FROM (
                 SELECT anchor,peer,row_number() OVER (
-                    PARTITION BY anchor ORDER BY score DESC,matched DESC,peer
-                ) AS n FROM local_neighbors WHERE anchor IN ({placeholders})
+                    PARTITION BY anchor ORDER BY score DESC,matched DESC,g.source_id
+                ) AS n FROM local_neighbors JOIN groups g ON g.id=peer WHERE anchor IN ({placeholders})
             ) ranked WHERE n>?
         )
     """, (*anchors, LOCAL_CONFLICT_LIMIT))
@@ -344,11 +347,34 @@ def disk_matching_size(db, key, check):
     return matching_size((row[0] for row in roots), neighbors, check)
 
 
-def read_coverage_edges(db):
+def coverage_metadata(db, include_local_conflicts, budget, check):
+    # Dense keys are local to the snapshot. Avoid two SQLite lookups per edge
+    # and derive a stable tie order from external IDs, independent of COPY order.
+    length = db.execute("SELECT coalesce(max(paragraph_key),0)+1 FROM paragraph_counts").fetchone()[0]
+    if length * (8 if include_local_conflicts else 4) > budget:
+        return None, None
+    counts = array("I", [0]) * length
+    ranks = array("I", [0]) * length if include_local_conflicts else None
+    query = "SELECT paragraph_key,chunks FROM paragraph_counts"
+    if include_local_conflicts:
+        query += " JOIN groups ON id=paragraph_key ORDER BY source_id"
+    for rank, (key, chunks) in enumerate(db.execute(query)):
+        if rank % 4096 == 0:
+            check()
+        counts[key] = chunks
+        if ranks is not None:
+            ranks[key] = rank
+    return counts, ranks
+
+
+def read_coverage_edges(db, counts):
     # Fetching advances the SQLite query. One timing per block keeps profiling
     # out of the per-edge loop and includes the initial statement execution.
     with measure("edge_read", "读取 SQLite 覆盖率边"):
         cursor = db.execute("""
+            SELECT short_key,long_key,short_chunk,long_chunk,score
+            FROM coverage_edges ORDER BY short_key,long_key,short_chunk,long_chunk
+        """ if counts is not None else """
             SELECT e.short_key,e.long_key,e.short_chunk,e.long_chunk,e.score,a.chunks,b.chunks
             FROM coverage_edges e
             CROSS JOIN paragraph_counts a ON a.paragraph_key=e.short_key
@@ -387,18 +413,37 @@ def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
                 PRIMARY KEY (anchor,peer)
             ) WITHOUT ROWID
         """)
+    # Each anchor stays on one path. Keep a bounded subset in memory and
+    # use the existing disk ranking for overflow, even on very large scans.
+    heaps = {}
+    memory_mb = MatrixSettings.load().memory_mb
+    # Limit the dense metadata arrays to 1/64 of the scan budget.
+    counts, ranks = coverage_metadata(db, include_local_conflicts, memory_mb * 1024**2 // 64, check)
+    heap_limit = min(LOCAL_HEAP_ANCHORS, memory_mb * 16) if ranks is not None else 0
     pending = []
     # Scan the primary key in order and keep only the current paragraph pair in memory.
     pair_count = edge_count = spilled_pairs = simple_pairs = 0
-    for (short_key, long_key), group in groupby(read_coverage_edges(db), lambda row: row[:2]):
-        check()
-        adjacency = {}
+    for (short_key, long_key), group in groupby(read_coverage_edges(db, counts), lambda row: row[:2]):
+        if pair_count % 256 == 0:
+            check()
+        adjacency = None
         score, best_edge = -math.inf, None
-        for size, (_, _, short_chunk, long_chunk, similarity, short_count, long_count) in enumerate(group, 1):
-            if size <= COVERAGE_EDGE_LIMIT:
+        for size, edge in enumerate(group, 1):
+            if counts is None:
+                _, _, short_chunk, long_chunk, similarity, short_count, long_count = edge
+            else:
+                _, _, short_chunk, long_chunk, similarity = edge
+            if size == 1:
+                first_short, first_long = short_chunk, long_chunk
+            elif size == 2:
+                second_short, second_long = short_chunk, long_chunk
+            elif size <= COVERAGE_EDGE_LIMIT:
+                if size == 3:
+                    adjacency = {first_short: [first_long]}
+                    adjacency.setdefault(second_short, []).append(second_long)
                 adjacency.setdefault(short_chunk, []).append(long_chunk)
             elif size == COVERAGE_EDGE_LIMIT + 1:
-                adjacency.clear()
+                adjacency = None
             if similarity > score:
                 score, best_edge = similarity, (short_chunk, long_chunk)
             elif similarity == score:
@@ -408,24 +453,37 @@ def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
         if size > COVERAGE_EDGE_LIMIT:
             matched = disk_matching_size(db, (short_key, long_key), check)
             spilled_pairs += 1
-        elif len(adjacency) == 1:
+        elif size == 1 or (size > 2 and len(adjacency) == 1):
             matched = 1
             simple_pairs += 1
         elif size == 2:
-            first, second = adjacency.values()
-            matched = 1 if first == second else 2
+            matched = 1 if first_short == second_short or first_long == second_long else 2
             simple_pairs += 1
         else:
             matched = matching_size(adjacency, adjacency.__getitem__, check)
         pair_count += 1
         edge_count += size
+        if counts is not None:
+            short_count, long_count = counts[short_key], counts[long_key]
         qualifies = (matched >= math.floor(short_count * min_coverage + 0.5) if short_count <= 4
                      else matched / short_count >= min_coverage)
         if qualifies:
             yield coverage_match(db, source_id, embedding_id, short_key, long_key, score, matched,
                                  short_count, long_count, best_edge)
         elif include_local_conflicts:
-            pending.extend(((short_key, long_key, score, matched), (long_key, short_key, score, matched)))
+            for anchor, peer in ((short_key, long_key), (long_key, short_key)):
+                heap = heaps.get(anchor)
+                if heap is None:
+                    if len(heaps) >= heap_limit:
+                        pending.append((anchor, peer, score, matched))
+                        continue
+                    heap = heaps[anchor] = []
+                # Same order as SQL: score DESC, matched DESC, source_id ASC.
+                item = (score, matched, -ranks[peer], peer)
+                if len(heap) < LOCAL_CONFLICT_LIMIT:
+                    heapq.heappush(heap, item)
+                elif item > heap[0]:
+                    heapq.heapreplace(heap, item)
             if len(pending) >= LOCAL_CONFLICT_BATCH:
                 keep_local_neighbors(db, pending)
     count("coverage_pairs", pair_count)
@@ -434,6 +492,15 @@ def covered_pairs(db, min_coverage, check, *, include_local_conflicts=False):
     count("coverage_simple_pairs", simple_pairs)
     if include_local_conflicts:
         keep_local_neighbors(db, pending)
+        count("coverage_heap_anchors", len(heaps))
+        for anchor, heap in heaps.items():
+            pending.extend((anchor, peer, score, matched) for score, matched, _, peer in heap)
+            if len(pending) >= LOCAL_CONFLICT_BATCH:
+                check()
+                db.executemany("INSERT INTO local_neighbors VALUES (?,?,?,?)", pending)
+                pending.clear()
+        db.executemany("INSERT INTO local_neighbors VALUES (?,?,?,?)", pending)
+        heaps.clear()
         neighbors = db.execute("""
             SELECT n.anchor,n.peer,n.score,n.matched,a.chunks,b.chunks
             FROM local_neighbors n

@@ -90,3 +90,54 @@ def test_parallel_refinement_persists_results_and_cursor():
     finally:
         cache.close()
         engine.dispose()
+
+
+def test_local_prefilter_only_skips_provably_disjoint_cached_facts():
+    cache = BodyCache()
+    a = ("默认存储上限为10GB。", "企业版")
+    b = ("默认存储上限为10MB。", "企业版")
+    c = (b[0], "个人版")
+    d = ("普通说明。", "")
+    with use_fact_cache(cache.facts):
+        cache.facts.get(*a)
+        assert not cache.facts.rules_out_conflict(a, b)
+        for item in (b, c, d):
+            cache.facts.get(*item)
+        assert not cache.facts.rules_out_conflict(a, b)
+        assert cache.compare(a, b, conflict_only=True)[1] == "conflict"
+        assert cache.facts.rules_out_conflict(a, c)
+        assert cache.facts.rules_out_conflict(d, a)
+        assert cache.facts.rules_out_conflict(a, d)
+
+
+def test_refine_batch_prefilter_keeps_conflicts_normal_pairs_and_cursor():
+    models = models_for_run("prefilter")
+    snapshot, pair = models.ParagraphSnapshot.__table__, models.Pair.__table__
+    engine = create_engine("sqlite://")
+    models.metadata.create_all(engine)
+    bodies = {"a": "默认容量为10GB。", "b": "默认容量为10MB。", "c": "操作步骤。", "d": "普通说明。"}
+    cache = BodyCache()
+    cache.select_run("prefilter")
+    job = SimpleNamespace(run_id="prefilter", cursor_left="", cursor_right="", processed=0)
+    timing = RunTiming(job.run_id)
+    try:
+        with engine.begin() as connection:
+            connection.execute(snapshot.insert(), [
+                {"paragraph_id": pid, "data": {"content": body}} for pid, body in bodies.items()
+            ])
+            connection.execute(pair.insert(), [
+                {"id": pid, "left_id": "a", "right_id": pid, "similarity": .95, "conflict_only": pid != "c"}
+                for pid in "bcd"
+            ])
+        with Session(engine) as session, session.begin(), timing.activate(), use_fact_cache(cache.facts):
+            for body in bodies.values():
+                cache.facts.get(body, "")
+            refine_batch(session, job, models, cache, Event())
+            assert dict(session.execute(select(pair.c.id, pair.c.text_group)).all()) == {
+                "b": "conflict", "c": "other", "d": None,
+            }
+        assert timing.snapshot()["counters"]["local_fact_prefilter_skipped"] == 1
+        assert (job.processed, job.cursor_right, job.state) == (3, "d", "succeeded")
+    finally:
+        cache.close()
+        engine.dispose()

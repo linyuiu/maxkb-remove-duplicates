@@ -113,3 +113,69 @@ def test_insert_only_diff_retains_keyword_and_evidence(monkeypatch):
     result = compare("订单签收后可申请退款。", "订单签收后仅黄金会员可申请退款。")
     assert result["kind"] == "difference"
     assert result["differences"][0]["right_change"] == "仅黄金会员"
+
+
+def test_supplement_bound_keeps_containment_conflict_and_threshold(monkeypatch):
+    from app.text_refinement import BodyCache
+
+    cache = BodyCache()
+
+    def check(a, b, supplement=True):
+        return cache.compare((a, ""), (b, ""), conflict_only=False, supplement=supplement)
+
+    assert check("说明。" * 10 + "退款。", "退款。")[1] == "duplicate"
+    assert check("说明。" * 10 + "可以退款。", "不可以退款。")[1] == "conflict"
+    assert check("a" * 17, "a" * 17 + "xyz")[1] == "duplicate"
+    assert check("a" * 16, "a" * 17 + "xyz", False)[0]["kind"] == "local"
+    monkeypatch.setattr(text_comparison, "SequenceMatcher", lambda *a, **kw: pytest.fail("alignment"))
+    assert check("a" * 16, "a" * 17 + "xyz")[0] is None
+
+
+@pytest.mark.parametrize("question", ["支持导出？", "支持导出?", "支持导出？！"])
+def test_questions_do_not_assert_facts(question):
+    from app.text_facts import find_conflicts
+
+    assert not find_conflicts(question, "不支持导出。")
+    assert find_conflicts(question + "可以退款。", "不可以退款。")
+
+
+def test_inserted_restriction_prevents_near_duplicate():
+    before, after = "操作前请阅读相关使用说明。" * 5, "操作完成后请及时退出系统。" * 5
+    for a, b in [(before + after, before + "禁止导出。" + after),
+                 (before + "期限7天。" + after, before + after)]:
+        assert compare(a, b)["kind"] == "difference"
+
+
+@pytest.mark.parametrize("a,b", [
+    ("企业用户默认存储容量为10GB。", "企业用户默认存储容量为10MB。"),
+    ("最多支持1,000人。", "最多支持2,000人。"),
+    ("默认容量为１，０００．５ＭＢ。", "默认容量为1GB。"),
+])
+def test_quantity_conflicts_share_retrieval_key_and_keep_evidence(a, b):
+    from app.text_candidates import search_keys
+    from app.text_refinement import classify
+
+    lhs, rhs = search_keys(a), search_keys(b)
+    assert any(k.startswith("f") and lhs[k] != rhs[k] for k in lhs.keys() & rhs.keys())
+    for local in (True, False):
+        result, group, _ = classify((a, ""), (b, ""), conflict_only=local)
+        assert group == "conflict"
+        evidence = result["conflicts"][0]
+        assert (evidence["left"], evidence["right"]) == (a[:-1], b[:-1])
+        if "人" in a:
+            assert evidence["left_change"] == "1,000人"
+            assert evidence["right_change"] == "2,000人"
+
+
+@pytest.mark.parametrize("a,b", [
+    ("1,000人", "1000人"), ("1GB", "1000MB"), ("1GiB", "1024MiB"),
+    ("1.5TB", "1,500GB"), ("1GB", "1小时"), ("1Gbps", "2Gbps"),
+])
+def test_equivalent_or_unrelated_quantities_do_not_conflict(a, b):
+    from app.text_facts import find_conflicts
+
+    assert not find_conflicts("默认上限为" + a, "默认上限为" + b)
+
+
+def test_storage_change_without_quantity_context_cannot_be_near():
+    assert compare("企业用户存储容量为10GB。", "企业用户存储容量为10MB。")["kind"] == "difference"

@@ -72,8 +72,8 @@ class BodyCache:
         self.facts = FactCache(self.cache_bytes, CACHE_ENTRIES, track=True)
         self.classify_cached = lru_cache(maxsize=1024)(classify)
 
-    def compare(self, left, right, *, conflict_only):
-        return compare_cached(self.classify_cached, left, right, conflict_only)
+    def compare(self, left, right, *, conflict_only, supplement=False):
+        return compare_cached(self.classify_cached, left, right, conflict_only, supplement)
 
     def close(self):
         if self.pool is not None:
@@ -179,10 +179,10 @@ def body_size(entry):
     return getsizeof(entry) + sum(map(getsizeof, entry))
 
 
-def compare_cached(cached, left, right, conflict_only):
+def compare_cached(cached, left, right, conflict_only, supplement=False):
     if sum(len(text) for text in (*left, *right)) <= COMPARE_CACHE_CHARS:
-        return cached(left, right, conflict_only=conflict_only)
-    return classify(left, right, conflict_only=conflict_only)
+        return cached(left, right, conflict_only=conflict_only, supplement=supplement)
+    return classify(left, right, conflict_only=conflict_only, supplement=supplement)
 
 
 def initialize_text_worker(cache_bytes):
@@ -197,7 +197,7 @@ def compare_worker(task):
         return compare_cached(worker_classify_cached, left, right, conflict_only)
 
 
-def classify(left, right, *, conflict_only=False):
+def classify(left, right, *, conflict_only=False, supplement=False):
     left_body, left_title = left
     right_body, right_title = right
     # A local chunk candidate is displayed only when the rules produce
@@ -208,7 +208,9 @@ def classify(left, right, *, conflict_only=False):
     if conflict_only and not conflicts:
         count("local_alignment_skipped")
         return None, "other", 0.0
-    result = compare_bodies(left_body, right_body)
+    result = compare_bodies(left_body, right_body, duplicates_only=supplement and not conflicts)
+    if result is None:
+        return None, "other", 0.0
     kind = result["kind"]
     coverage = result.get("left_coverage")
     score = min(coverage, result["right_coverage"]) if coverage is not None else 0.0
@@ -248,12 +250,12 @@ def discover_anchor(session, job, models, cache, paragraph_id, candidates, exact
         existing = existing_pairs.get((candidate, paragraph_id)) or existing_pairs.get((paragraph_id, candidate))
         if existing is None or existing[1]:
             pending[candidate] = existing
-    cache.load(session, models.ParagraphSnapshot, pending.keys() - cache.bodies.keys(), max_chars=PREFETCH_MAX_CHARS)
+    cache.load(session, models.ParagraphSnapshot, {pid for pid in pending if pid not in cache.bodies}, max_chars=PREFETCH_MAX_CHARS)
     rows = []
     for candidate, existing in sorted(pending.items()):
         left, right = sorted((paragraph_id, candidate))
         result, group, score = cache.compare(*cache.get_pair(session, models.ParagraphSnapshot, left, right),
-                                             conflict_only=False)
+                                             conflict_only=False, supplement=True)
         if group == "other" or (result["kind"] == "exact" and candidate != exact):
             continue
         if existing is not None:
@@ -427,12 +429,12 @@ def refine_batch(session, job, models, cache, stopped):
     deadline = time.monotonic() + BATCH_SECONDS
     paragraph_ids = {paragraph_id for _, left, right, conflict_only, text_group in candidates
                      if not (conflict_only and text_group is not None) for paragraph_id in (left, right)}
-    cache.load(session, models.ParagraphSnapshot, paragraph_ids - cache.bodies.keys(),
+    cache.load(session, models.ParagraphSnapshot, {pid for pid in paragraph_ids if pid not in cache.bodies},
                max_chars=PREFETCH_MAX_CHARS)
     updates = []
     parallel_ids = []
     parallel_tasks = []
-    scanned = 0
+    scanned = prefiltered = 0
 
     def save_result(pair_id, conflict_only, compared):
         result, group, score = compared
@@ -448,7 +450,10 @@ def refine_batch(session, job, models, cache, stopped):
         if conflict_only and supplemented is not None:
             continue
         left, right = cache.get_pair(session, models.ParagraphSnapshot, left_id, right_id)
-        if (cache.workers > 1 and left[0] != right[0]
+        if conflict_only and cache.facts.rules_out_conflict(left, right):
+            # Keep normal pairs and cold entries on the full comparison path.
+            prefiltered += 1
+        elif (cache.workers > 1 and left[0] != right[0]
                 and max(len(left[0]), len(right[0]), len(left[1]), len(right[1])) <= PREFETCH_MAX_CHARS):
             parallel_ids.append(pair_id)
             parallel_tasks.append((left, right, conflict_only))
@@ -456,6 +461,9 @@ def refine_batch(session, job, models, cache, stopped):
             save_result(pair_id, conflict_only, cache.compare(left, right, conflict_only=conflict_only))
         if time.monotonic() >= deadline:
             break
+    if prefiltered:
+        count("local_fact_prefilter_skipped", prefiltered)
+        count("local_alignment_skipped", prefiltered)
     if parallel_tasks:
         for pair_id, (_, _, conflict_only), result in zip(
             parallel_ids, parallel_tasks, cache.compare_batch(parallel_tasks), strict=True,

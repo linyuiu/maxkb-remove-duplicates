@@ -32,14 +32,15 @@ def search_keys(body, title="", *, fuzzy=True):
     # Select stable keys for overlapping text. Shared statement frames do not
     # depend on their numeric value or whether the statement allows the action.
     values = {}
-    entries, _ = prepared_facts(body, title or "")
-    for fact in entries:
-        key = signature("f", "\0".join((fact.frame, fact.dimension, *sorted(fact.scope))))
-        variant = signature("v", str(fact.value if isinstance(fact.value, bool) else fact.value.normalize()))
-        existing = values.setdefault(key, variant)
-        if existing != variant:
-            values[key] = ""
-    frame_keys = heapq.nsmallest(FACT_LIMIT, (key for key, variant in values.items() if variant))
+    _, index = prepared_facts(body, (title or "")[:512])
+    for (frame, dimension, scope), group in index.items():
+        key = signature("f", "\0".join((frame, dimension, *sorted(scope))))
+        # Canonicalize interval order. Equal endpoints with different operators
+        # must still be retrievable (e.g. <10 and >=10).
+        parts = sorted(fact.op + str(fact.value if isinstance(fact.value, bool) else fact.value.normalize())
+                       for fact in group)
+        values[key] = signature("v", "|".join(parts))
+    frame_keys = heapq.nsmallest(FACT_LIMIT, values)
     chars = NON_TEXT.sub("", normalized(body[:MAX_TEXT]))
     grams = {chars[i:i + 3] for i in range(len(chars) - 2)}
     gram_keys = (signature("g", gram) for gram in grams)
@@ -96,9 +97,13 @@ def lexical_candidates(session, term, anchors, exclude_same_document, popularity
         column("keys", ARRAY(String)), column("variants", ARRAY(String)),
     ).render_derived(with_types=True)
     tokens = func.unnest(batch.c["keys"], batch.c.variants).table_valued("key", "variant").render_derived()
-    hits = select(term.paragraph_id, term.document_id).where(term.term == tokens.c.key).correlate(tokens)
+    hits = select(term.paragraph_id).where(
+        term.term == tokens.c.key, term.paragraph_id != batch.c.paragraph_id,
+    ).correlate(tokens, batch)
+    if exclude_same_document:
+        hits = hits.where(term.document_id != batch.c.document_id)
     gram_hits = hits.where(tokens.c.variant == "").limit(POSTING_LIMIT)
-    # Keep the value ranges and limits before same-document filtering.
+    # Apply document scope before limiting each opposing value range.
     fact_hits = [
         hits.where(tokens.c.variant != "", comparison).order_by(term.variant, term.paragraph_id)
         .limit(CANDIDATE_LIMIT)
@@ -106,11 +111,7 @@ def lexical_candidates(session, term, anchors, exclude_same_document, popularity
     ]
     postings = union_all(gram_hits, *fact_hits).lateral()
     fact_hit = func.max(case((tokens.c.key.startswith("f"), 1), else_=0))
-    matches = select(postings.c.paragraph_id).select_from(tokens.join(postings, true())).where(
-        postings.c.paragraph_id != batch.c.paragraph_id,
-    )
-    if exclude_same_document:
-        matches = matches.where(postings.c.document_id != batch.c.document_id)
+    matches = select(postings.c.paragraph_id).select_from(tokens.join(postings, true()))
     matches = matches.group_by(postings.c.paragraph_id).having(or_(fact_hit == 1, func.count() >= 2))
     matches = matches.order_by(fact_hit.desc(), func.count().desc(), postings.c.paragraph_id)
     exact = exact_lookup(table, batch.c.digest, batch.c.paragraph_id, batch.c.document_id, exclude_same_document)

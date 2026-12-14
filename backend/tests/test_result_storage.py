@@ -330,6 +330,26 @@ def test_common_clause_retrieval_prioritizes_opposing_values(connection):
         assert lexical_candidates(session, terms, anchors, True, popularity) == results
 
 
+def test_same_document_postings_do_not_crowd_out_conflict_candidates(connection):
+    from collections import OrderedDict
+    from app.text_candidates import CANDIDATE_LIMIT, lexical_candidates
+
+    seed(connection)
+    terms = models_for_run("first").terms
+    with connection.begin():
+        connection.execute(terms.insert(), [
+            {"term": "f-clause", "variant": "v20", "paragraph_id": f"local-{i:02d}", "document_id": "doc-a"}
+            for i in range(CANDIDATE_LIMIT)
+        ] + [
+            {"term": "f-clause", "variant": "v20", "paragraph_id": "outside", "document_id": "doc-b"},
+        ])
+    anchor = ("anchor", "doc-a", "e-anchor", {"f-clause": "v10"})
+    with Session(connection) as session:
+        assert lexical_candidates(session, terms, [anchor], True, OrderedDict()) == {
+            "anchor": (None, {"outside"}),
+        }
+
+
 def test_historical_results_are_served_without_requeuing_or_advancing_jobs(connection, monkeypatch):
     from threading import Event
 

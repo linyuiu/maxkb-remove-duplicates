@@ -4,6 +4,7 @@ from copy import deepcopy
 import math
 
 import pytest
+from sqlalchemy import text
 from app.estimation import comparison_count, historical_samples, initial_timing, phase_prediction, timing
 from app.matrix import ENGINE
 from app.scan_plan import PLAN_VERSION, matrix_cells
@@ -204,8 +205,9 @@ def test_estimate_calibrates_projected_database_history_and_preserves_read_only_
     cfg=config()
     monkeypatch.setenv("PG_SHARED_BUFFERS","2GB")  # Read the real PG value, not the deploy template.
     with snapshot_db.sessions.begin() as s:
+        shared_buffers = s.scalar(text("SELECT pg_size_bytes(current_setting('shared_buffers'))"))
         runtime=execution_plan(cfg,768,s)
-        assert runtime["shared_buffers_bytes"]==16*1024**2
+        assert runtime["shared_buffers_bytes"] == shared_buffers
         saved=deepcopy(runtime)
         if case=="cache_changed":saved["shared_buffers_bytes"]+=1024**2
         record=sample()
@@ -232,7 +234,7 @@ def test_estimate_calibrates_projected_database_history_and_preserves_read_only_
         result=estimation.estimate(None,cfg,s)
     assert result["basis"]==basis and result["chunks"]==1000 and result["comparisons"]==499500
     assert len(queries)==1 and "<=>" not in queries[0]
-    assert result["execution_plan"]["shared_buffers_bytes"]==16*1024**2
+    assert result["execution_plan"]["shared_buffers_bytes"] == shared_buffers
     assert result["matrix_cells"]==550000
     if basis=="initial":
         assert 0<result["seconds_low"]<=result["seconds_expected"]<=result["seconds_high"]
